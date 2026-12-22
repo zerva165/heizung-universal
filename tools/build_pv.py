@@ -11,6 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from yamlgen import Inp, dump  # noqa: E402
 from build_raumheizung import sel_entity, sel_number, c  # noqa: E402
+from build_klima import DIREKT, klima_befehl  # noqa: E402
 
 BASIS = Path(__file__).resolve().parent.parent
 ZIELDATEI = BASIS / "blueprints" / "automation" / "ha_heizung_universal" / "pv_ueberschussheizen.yaml"
@@ -46,8 +47,10 @@ def inputs():
         "geraete": {"name": "Raum und Geräte", "icon": "mdi:home-lightning-bolt", "input": {
             "raum_name": {"name": "Raumname", "default": "Raum", "selector": {"text": {}}},
             "raum_schluessel": {"name": "Raumkennung", "default": "raum", "selector": {"text": {}}},
-            "better_thermostat": {"name": "Better Thermostat des Raums", "selector": sel_entity("climate", integration="better_thermostat")},
-            "heizkoerper": {"name": "Heizkörperthermostate", "description": "Alle Heizkörperthermostate des Raums. Vor dem PV-Heizen müssen alle auf Frostschutz (≤ 5 °C) stehen.",
+            "better_thermostat": {"name": "Thermostat des Raums", "description": "Dasselbe wie in der Raumheizungssteuerung (Better Thermostat oder ein anderes Thermostat).",
+                                  "selector": sel_entity("climate")},
+            "heizkoerper": {"name": "Heizkörperthermostate", "description": ("Alle Heizkörperthermostate des Raums. Vor dem PV-Heizen müssen alle ausgeschaltet sein oder auf Frostschutz stehen "
+                                                                              "(≤ 5 °C; bei Geräten mit höherer Mindesttemperatur auf dieser)."),
                             "selector": {"entity": {"multiple": True, "filter": [{"domain": ["climate"]}]}}},
             "ventile": {"name": "Ventilöffnungs-Sensoren (optional)", "default": [], "description": "Wenn vorhanden: alle müssen 0 % melden, bevor die Klimaanlage heizt.",
                         "selector": {"entity": {"multiple": True, "filter": [{"domain": ["sensor"]}]}}},
@@ -122,8 +125,16 @@ def inputs():
     }
 
 
+# Heizkörper zu: Solltemperatur auf Frostschutz (≤ 5 °C; Geräte mit höherer Mindesttemperatur: diese, höchstens 10 °C) – oder ausgeschaltet,
+# wenn das Gerät dabei keine Solltemperatur meldet bzw. selbst das Raumthermostat ist. Raumthermostat pausiert: „Aus“, ohne diese Betriebsart Frostschutz.
+_GRENZE = "[5, [state_attr({e}, 'min_temp') | float(5), 10] | min] | max"
+TRV_ZU = ("((states(t) in ['heat', 'off', 'auto', 'heat_cool'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= "
+          + _GRENZE.replace("{e}", "t") + ") or (is_state(t, 'off') and (t == bt or not is_number(state_attr(t, 'temperature')))))")
+BT_ZU = ("(is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and is_number(state_attr(bt, 'temperature')) "
+         "and state_attr(bt, 'temperature') | float(99) <= " + _GRENZE.replace("{e}", "bt") + "))")
+
 X = r"""{%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, alter_min=999999) -%}
-{%- for t in heizkoerper -%}{%- if not (states(t) in ['heat', 'off'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= 5) -%}{%- set ns.trv_zu = false -%}{%- endif -%}{%- endfor -%}
+{%- for t in heizkoerper -%}{%- if not __TRV_ZU__ -%}{%- set ns.trv_zu = false -%}{%- endif -%}{%- endfor -%}
 {%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.ventile_zu = false -%}{%- endif -%}{%- endfor -%}
 {%- for e in [soc, netz, akku_leistung, pv_leistung, verbrauch] -%}
 {%- set ts = (state_attr(e, zeitstempel_attribut) if zeitstempel_attribut | trim != '' else (states[e].last_reported if states[e] is not none else none)) -%}
@@ -131,7 +142,7 @@ X = r"""{%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, 
 {%- set ns.alter_max = [ns.alter_max, alt] | max -%}{%- set ns.alter_min = [ns.alter_min, alt] | min -%}
 {%- endfor -%}
 {{ dict(preparing=is_state(f_vorbereitung, 'on'), radiator_deadline=states(t_heizkoerper),
- radiators_closed=(is_state(bt, 'off') and heizkoerper | count > 0 and ns.trv_zu and ns.ventile_zu),
+ radiators_closed=(__BT_ZU__ and heizkoerper | count > 0 and ns.trv_zu and ns.ventile_zu),
  soc=(states(soc) | float(none)), grid=(states(netz) | float(none)), battery=(states(akku_leistung) | float(none)),
  pv=(states(pv_leistung) | float(none)), load=(states(verbrauch) | float(none)), outdoor=(states(aussen) | float(none)),
  room=(states(raumfuehler) | float(none)), target=(pv_ziel | float), profile=states(heizprofil),
@@ -142,7 +153,7 @@ X = r"""{%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, 
  sent=is_state(f_heizbefehl, 'on'), pending=is_state(f_auftrag, 'on'), fault=is_state(f_fehler, 'on'), retried=is_state(f_wiederholt, 'on'),
  main_on=(this.state == 'on' if this is defined and this.state is defined else true),
  watch_on=is_state(klima_automation, 'on'), profile_on=is_state(raumheizung_automation, 'on'),
- bt_ready=(states(bt) in ['heat', 'off']), remote_ready=(is_state(klima_sender, 'on') and befehl_heizen != '' and befehl_heizen_aus != ''
+ bt_ready=(states(bt) in ['heat', 'off', 'auto', 'heat_cool']), remote_ready=((states(klima_sender) not in ['unknown', 'unavailable'] if direkt else is_state(klima_sender, 'on')) and befehl_heizen != '' and befehl_heizen_aus != ''
    and (not steckdose_ok or states(klima_steckdose) in ['on', 'off'])),
  leistung_ok=(leistung_ok and is_number(states(klima_leistung))), laeuft=(leistung_ok and states(klima_leistung) | float(0) >= laeuft_ab_w | float),
  leistung=(states(klima_leistung) if leistung_ok else ''),
@@ -155,7 +166,7 @@ X = r"""{%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, 
  boot=(trigger is defined and trigger.id == 'boot'),
  helpers_ok=([t_startfrist, t_mangelfrist, t_wiederholung, t_waermepruefung, t_sperre, t_freigabe, t_schaltpause, t_heizkoerper,
    f_heizfreigabe, f_ir_geprueft, f_regelung, f_heizbefehl, f_auftrag, f_fehler, f_wiederholt, f_vorbereitung, starttemperatur, status_text]
-   | select('is_state', ['unknown', 'unavailable']) | list | count == 0)) }}"""
+   | select('is_state', ['unknown', 'unavailable']) | list | count == 0)) }}""".replace("__TRV_ZU__", TRV_ZU).replace("__BT_ZU__", BT_ZU)
 
 D = r"""{%- set ns = namespace(reason='', op='wait', ir_fault=false) -%}
 {%- if x.boot -%}{%- set ns.reason = 'Neustart: normale Heizung wiederherstellen' -%}
@@ -167,7 +178,7 @@ D = r"""{%- set ns = namespace(reason='', op='wait', ir_fault=false) -%}
 {%- elif x.profile not in pv_profile -%}{%- set ns.reason = 'Heizprofil erlaubt kein PV-Heizen' -%}
 {%- elif not x.cooling_clear -%}{%- set ns.reason = 'Kuehlbetrieb oder manuelle Klimabedienung hat Vorrang' -%}
 {%- elif not x.windows_closed -%}{%- set ns.reason = 'Fenster offen oder unbekannt' -%}
-{%- elif not x.bt_ready or not x.remote_ready -%}{%- set ns.reason = 'BT oder IR-Sender nicht verfuegbar' -%}
+{%- elif not x.bt_ready or not x.remote_ready -%}{%- set ns.reason = 'Thermostat oder Klimaanlage/IR-Sender nicht verfuegbar' -%}
 {%- elif x.soc is none or x.grid is none or x.battery is none or x.pv is none or x.load is none or x.outdoor is none or x.room is none or x.target is none -%}{%- set ns.reason = 'Pflichtmesswert ist nicht numerisch' -%}
 {%- elif not (0 <= x.soc <= 100 and -100000 < x.grid < 100000 and -100000 < x.battery < 100000 and 0 <= x.pv < 100000 and 0 <= x.load < 100000 and -40 <= x.outdoor <= 60 and -10 <= x.room <= 50 and 5 < x.target <= 30) -%}{%- set ns.reason = 'Messwert unplausibel oder Raumziel ausserhalb des Bereichs' -%}
 {%- elif x.baseline is none -%}{%- set ns.reason = 'Einstellwert nicht numerisch' -%}
@@ -191,11 +202,12 @@ D = r"""{%- set ns = namespace(reason='', op='wait', ir_fault=false) -%}
 {%- elif x.preparing -%}{%- set ns.op = 'wait_radiators' -%}{%- set ns.reason = 'Warte auf Heizkoerper: Frostschutz und Ventile 0 Prozent' -%}
 {%- elif x.owner and x.sent and x.room >= x.target -%}{%- set ns.op = 'cycle_off' -%}{%- set ns.reason = 'PV-Ziel ' ~ x.target ~ ' Grad erreicht: Klima-Pause' -%}
 {%- elif x.owner and x.sent and x.waermepruefung == 'idle' -%}
-{%- if x.room < x.baseline + x.rise - 0.00001 -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Kein ausreichender Temperaturanstieg in ' ~ (pruef_minuten | int) ~ ' Minuten' -%}
-{%- else -%}{%- set ns.op = 'proof_reset' -%}{%- set ns.reason = 'Temperaturanstieg erkannt; naechstes Prueffenster' -%}{%- endif -%}
+{%- if x.room >= x.baseline + x.rise - 0.00001 -%}{%- set ns.op = 'proof_reset' -%}{%- set ns.reason = 'Temperaturanstieg erkannt; naechstes Prueffenster' -%}
+{%- elif x.room_age >= (pruef_minuten | int) * 60 -%}{%- set ns.op = 'proof_extend' -%}{%- set ns.reason = 'Raumfuehler hat im Prueffenster nicht gemeldet: Waermepruefung verlaengert' -%}
+{%- else -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Kein ausreichender Temperaturanstieg in ' ~ (pruef_minuten | int) ~ ' Minuten' -%}{%- endif -%}
 {%- elif x.owner and x.sent and x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft -%}{%- set ns.op = 'stop' -%}{%- set ns.ir_fault = true -%}{%- set ns.reason = 'Klimaanlage reagiert auch auf die IR-Wiederholung nicht (' ~ x.leistung ~ ' W)' -%}
 {%- elif x.owner and x.sent and not x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung: Klimaanlage nimmt nur ' ~ x.leistung ~ ' W auf' -%}
-{%- elif x.owner and x.sent and not x.retried and x.ir_wiederholung == 'idle' and not x.leistung_ok and x.room < x.baseline + x.rise - 0.00001 and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung wegen fehlendem Temperaturanstieg' -%}
+{%- elif x.owner and x.sent and not x.retried and x.ir_wiederholung == 'idle' and not x.leistung_ok and x.room < x.baseline + x.rise - 0.00001 and x.room_age < (wiederholung_minuten | int) * 60 and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung wegen fehlendem Temperaturanstieg' -%}
 {%- elif x.owner and x.sent -%}{%- set ns.op = 'active' -%}{%- set ns.reason = 'PV heizt angefordert' -%}
 {%- elif x.wiederanlaufsperre != 'idle' -%}{%- set ns.reason = (sperre_minuten | int) ~ '-Minuten-Wiederanlaufsperre' -%}
 {%- elif not x.owner and x.soc < soc_start | float -%}{%- set ns.reason = 'Akku unter ' ~ (soc_start | int) ~ ' Prozent' -%}
@@ -207,6 +219,15 @@ D = r"""{%- set ns = namespace(reason='', op='wait', ir_fault=false) -%}
 {%- else -%}{%- set ns.op = 'qualify' -%}{%- set ns.reason = 'Startbedingungen: ' ~ (start_bestaetigung | int) ~ ' Minuten bestaetigen' -%}
 {%- endif -%}
 {{ dict(op=ns.op, reason=ns.reason, safe=safe, poor=poor, lease=safe and x.owner and ns.op != 'stop', ir_fault=ns.ir_fault) }}"""
+
+
+# Vorprüfung des 30-s-Rasters (Bausteine 1.9.0, Datenbankschonung 04.12.2026): Ein Rasterlauf ohne PV-Verantwortung, ohne gesendeten Befehl,
+# ohne offenen Auftrag und ohne Startvorbereitung, dessen Entscheidung „blockiert/warten“ lautet (keine laufende Startfrist) oder der eine
+# bereits laufende Startbestätigung nur fortsetzt, würde nur den unveränderten Status erneut schreiben. Solche Läufe starten nicht –
+# so entstehen keine Zustandszeilen, Logbuch- und Datenbankeinträge. Geprüft wird weiterhin alle 30 s; alle anderen Auslöser laufen wie bisher.
+RASTER_NOETIG = ("{{ trigger.id != 'sicherheit' or x.owner or x.sent or x.pending or x.preparing or not ("
+                 "(d.op in ['blocked', 'wait'] and is_state(t_startfrist, 'idle') and states(status_text) == ('Blockiert: ' ~ d.reason)[:255]) or "
+                 "(d.op == 'qualify' and not is_state(t_startfrist, 'idle') and states(status_text) == (d.reason | string)[:255])) }}")
 
 
 def status(tpl):
@@ -230,8 +251,7 @@ def flag(alias, fvar, an):
 
 
 def ir(alias, befehl):
-    return {"alias": alias, "action": "remote.send_command", "target": {"entity_id": "{{ klima_sender }}"},
-            "data": {"device": "{{ ir_geraet }}", "command": "{{ " + befehl + " }}"}}
+    return klima_befehl(alias, "{{ " + befehl + " }}")
 
 
 def strom_sichern():
@@ -250,10 +270,9 @@ def ir_ein():
     return {"alias": "HEIZEN-Befehl als abgesicherter Auftrag senden", "continue_on_error": True, "sequence": [
         flag("IR-Auftrag als offen markieren", "f_auftrag", True),
         {"alias": "Nur senden, wenn alle Heizkörper sicher geschlossen sind", "condition": "template",
-         "value_template": ("{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not (states(t) in ['heat', 'off'] and is_number(state_attr(t, 'temperature')) "
-                            "and state_attr(t, 'temperature') | float(99) <= 5) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}"
+         "value_template": ("{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not " + TRV_ZU + " -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}"
                             "{%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}"
-                            "{{ is_state(bt, 'off') and heizkoerper | count > 0 and ns.zu }}")},
+                            "{{ " + BT_ZU + " and heizkoerper | count > 0 and ns.zu }}")},
         strom_sichern(),
         ir("Gelernten Vollzustand HEIZEN senden", "befehl_heizen"),
         flag("Heizbefehl als aktiv markieren", "f_heizbefehl", True),
@@ -305,26 +324,20 @@ def beenden():
 
 def trigger():
     return [
-        {"alias": "Energie-, Raum- oder Schutzdaten geändert", "trigger": "state", "entity_id": Inp("soc"), "id": "daten"},
-        {"alias": "Netzleistung geändert", "trigger": "state", "entity_id": Inp("netz"), "id": "daten"},
-        {"alias": "Batterieleistung geändert", "trigger": "state", "entity_id": Inp("akku_leistung"), "id": "daten"},
-        {"alias": "PV-Leistung geändert", "trigger": "state", "entity_id": Inp("pv_leistung"), "id": "daten"},
-        {"alias": "Hausverbrauch geändert", "trigger": "state", "entity_id": Inp("verbrauch"), "id": "daten"},
-        {"alias": "Raum- oder Außentemperatur geändert", "trigger": "state", "entity_id": Inp("raumfuehler"), "id": "daten"},
-        {"alias": "Außentemperatur geändert", "trigger": "state", "entity_id": Inp("aussentemperatur"), "id": "daten"},
-        {"alias": "Better Thermostat geändert", "trigger": "state", "entity_id": Inp("better_thermostat"), "id": "daten"},
-        {"alias": "Heizkörperthermostat geändert", "trigger": "state", "entity_id": Inp("heizkoerper"), "id": "daten"},
-        {"alias": "Ventilöffnung geändert", "trigger": "state", "entity_id": Inp("ventile"), "id": "daten"},
-        {"alias": "Fenster geändert", "trigger": "state", "entity_id": Inp("fensterkontakte"), "id": "daten"},
-        {"alias": "Heizprofil oder Klimabedienung geändert", "trigger": "state", "entity_id": Inp("heizprofil"), "id": "daten"},
-        {"alias": "Klima-Modus geändert", "trigger": "state", "entity_id": Inp("klima_modus"), "id": "daten"},
-        {"alias": "Kühlbefehl der Klimaautomatik geändert", "trigger": "state", "entity_id": Inp("klima_aktiv"), "id": "daten"},
-        {"alias": "PV-Heizfreigabe geändert", "trigger": "state", "entity_id": Inp("f_heizfreigabe"), "id": "daten"},
-        {"alias": "IR-Prüffreigabe geändert", "trigger": "state", "entity_id": Inp("f_ir_geprueft"), "id": "daten"},
-        {"alias": "IR-Fehler quittiert oder gesetzt", "trigger": "state", "entity_id": Inp("f_fehler"), "id": "daten"},
-        {"alias": "Startvorbereitung geändert", "trigger": "state", "entity_id": Inp("f_vorbereitung"), "id": "daten"},
-        {"alias": "Raumheizung oder Klimaautomatik ein-/ausgeschaltet", "trigger": "state", "entity_id": Inp("raumheizung_automation"), "id": "daten"},
-        {"alias": "Klimaautomatik ein-/ausgeschaltet", "trigger": "state", "entity_id": Inp("klima_automation"), "id": "daten"},
+        # Auslöser-Prüfung 26.11.2026: Energie-, Raum-, Außen-, Heizkörper- und Ventildaten liest das 30-s-Raster („sicherheit“) bei jedem Lauf
+        # ohnehin vollständig – eigene Auslöser dafür entfallen (Reaktion höchstens 30 s später). Sofort reagiert die Automation weiterhin auf
+        # Bedienung, Fenster, Schutz-Merker und echte Zustandswechsel (to: null = keine reinen Attributänderungen wie „zuletzt ausgelöst“).
+        {"alias": "Thermostat: Zustand geändert (heizen/aus/nicht verfügbar)", "trigger": "state", "entity_id": Inp("better_thermostat"), "to": None, "id": "daten"},
+        {"alias": "Fenster geändert", "trigger": "state", "entity_id": Inp("fensterkontakte"), "to": None, "id": "daten"},
+        {"alias": "Heizprofil oder Klimabedienung geändert", "trigger": "state", "entity_id": Inp("heizprofil"), "to": None, "id": "daten"},
+        {"alias": "Klima-Modus geändert", "trigger": "state", "entity_id": Inp("klima_modus"), "to": None, "id": "daten"},
+        {"alias": "Kühlbefehl der Klimaautomatik geändert", "trigger": "state", "entity_id": Inp("klima_aktiv"), "to": None, "id": "daten"},
+        {"alias": "PV-Heizfreigabe geändert", "trigger": "state", "entity_id": Inp("f_heizfreigabe"), "to": None, "id": "daten"},
+        {"alias": "IR-Prüffreigabe geändert", "trigger": "state", "entity_id": Inp("f_ir_geprueft"), "to": None, "id": "daten"},
+        {"alias": "IR-Fehler quittiert oder gesetzt", "trigger": "state", "entity_id": Inp("f_fehler"), "to": None, "id": "daten"},
+        {"alias": "Startvorbereitung geändert", "trigger": "state", "entity_id": Inp("f_vorbereitung"), "to": None, "id": "daten"},
+        {"alias": "Raumheizung ein-/ausgeschaltet", "trigger": "state", "entity_id": Inp("raumheizung_automation"), "to": None, "id": "daten"},
+        {"alias": "Klimaautomatik ein-/ausgeschaltet", "trigger": "state", "entity_id": Inp("klima_automation"), "to": None, "id": "daten"},
         *[{"alias": f"Frist abgelaufen: {n}", "trigger": "event", "event_type": "timer.finished", "event_data": {"entity_id": Inp(k)}, "id": "timer"}
           for k, n, _, _ in TIMER],
         {"alias": "Alle 30 s: stillstehende Daten prüfen und befristete Freigabe erneuern", "trigger": "time_pattern", "seconds": "/30", "id": "sicherheit"},
@@ -417,6 +430,10 @@ def aktionen():
                 {"alias": "Status bei erfolgreicher Wiederholung", "if": [c("Auftrag geschlossen", "{{ is_state(f_auftrag, 'off') }}")], "then": [
                     t_start("IR-Wiederholungsfrist neu starten (danach Rückmeldung über die Leistung prüfen)", "t_wiederholung", "wiederholung_minuten"),
                     status("d.reason")]}]},
+            {"alias": "Raumfühler hat im Prüffenster nicht gemeldet: Wärmeprüfung verlängern (Referenz bleibt)",
+             "conditions": [c("Prüfung ohne neuen Messwert", "{{ d.op == 'proof_extend' }}")], "sequence": [
+                t_start("Wärmeprüfung verlängern", "t_waermepruefung", "pruef_minuten"),
+                status("d.reason")]},
             {"alias": "Temperaturwirkung vorhanden: neues Prüffenster", "conditions": [c("Prüfung bestanden", "{{ d.op == 'proof_reset' }}")], "sequence": [
                 {"alias": "Neue Temperaturreferenz merken", "action": "input_number.set_value", "target": {"entity_id": "{{ starttemperatur }}"}, "data": {"value": "{{ x.room }}"}},
                 t_start("Wärmeprüfung neu starten", "t_waermepruefung", "pruef_minuten"),
@@ -456,6 +473,7 @@ def variablen():
                    "{%- elif kv[0] == 'h' -%}{%- set d.h = kv[1] -%}{%- elif kv[0] == 'ha' -%}{%- set d.ha = kv[1] -%}{%- endif -%}"
                    "{%- endif -%}{%- endfor -%}{{ {'s': d.s, 'g': d.g, 'h': d.h, 'ha': d.ha} }}")
     v["klima_sender"] = "{{ ir_cfg.s }}"
+    v["direkt"] = DIREKT
     v["ir_geraet"] = "{{ ir_cfg.g }}"
     v["befehl_heizen"] = "{{ ir_cfg.h | replace('{stufe}', (heizstufe | int) | string) }}"
     v["befehl_heizen_aus"] = "{{ ir_cfg.ha | replace('{stufe}', (heizstufe | int) | string) }}"
@@ -466,7 +484,7 @@ def blueprint():
     return {
         "blueprint": {
             "name": "PV-Überschussheizen (Raum)",
-            "description": "Paketversion 1.6.0 · " + (
+            "description": "Paketversion 1.11.0 · " + (
                 "Optionale Ergänzung für Räume mit Klimaanlage: Bei PV-Überschuss und voller Batterie heizt die Klimaanlage (IR-Vollzustand) "
                 "statt der Zentralheizung. Ablauf: Startbedingungen 5 min bestätigen → Heizkörper über die "
                 "Raumheizungssteuerung schließen und Ventile prüfen → Klimaanlage heizen → Wärmeprüfung mit einer IR-Wiederholung → "
@@ -480,9 +498,12 @@ def blueprint():
         },
         "mode": "queued", "max": 20, "max_exceeded": "warning", "trace": {"stored_traces": 20},
         "trigger_variables": {"pruef_aus_tv": Inp("pruef_aus_min")},
-        "variables": variablen(), "triggers": trigger(), "conditions": [
+        # x/d auch vor den Bedingungen: Vorprüfung des 30-s-Rasters (die Aktionen lesen x/d danach frisch neu)
+        "variables": {**variablen(), "x": X, "d": D}, "triggers": trigger(), "conditions": [
             {"alias": "Nur Ablauf-Ereignisse der eigenen Timer auswerten", "condition": "template",
-             "value_template": "{{ trigger.id != 'timer' or trigger.event.data.entity_id in [t_startfrist, t_mangelfrist, t_wiederholung, t_waermepruefung, t_sperre, t_freigabe, t_schaltpause, t_heizkoerper] }}"}],
+             "value_template": "{{ trigger.id != 'timer' or trigger.event.data.entity_id in [t_startfrist, t_mangelfrist, t_wiederholung, t_waermepruefung, t_sperre, t_freigabe, t_schaltpause, t_heizkoerper] }}"},
+            {"alias": "30-s-Raster nur starten, wenn der Lauf etwas schalten, eine Frist bedienen oder den Status ändern würde", "condition": "template",
+             "value_template": RASTER_NOETIG}],
         "actions": aktionen(),
     }
 

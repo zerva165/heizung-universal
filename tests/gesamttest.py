@@ -52,7 +52,7 @@ def trv_modell(sim, eid, alt, neu):
 
 
 def raum(start, *, vorheizen=False, vh=None, fenster=True, boost=True, klima=False, pv=False, modus="produktiv", extra=None, temp=19.0,
-         profil="Komfort", aussen=8.0, vor_start=None, trv=True):
+         profil="Komfort", aussen=8.0, vor_start=None, trv=True, kl_extra=None, pv_extra=None):
     s = Sim(start)
     SIMS.append(s)
     Z = s.zustand
@@ -129,6 +129,10 @@ def raum(start, *, vorheizen=False, vh=None, fenster=True, boost=True, klima=Fal
                       raumheizung_automation="automation.rh", klima_automation="automation.kl", klima_modus="input_select.kmodus",
                       klima_aktiv="input_boolean.kaktiv", starttemperatur="input_number.pv_starttemp", status_text="input_text.pv_status", **flags, **timer)
     ein.update(extra or {})
+    if kl_ein:
+        kl_ein.update(kl_extra or {})
+    if pv_ein:
+        pv_ein.update(pv_extra or {})
     if vor_start:
         vor_start(s)
     Automation(s, "automation.rh", RH, ein)
@@ -693,8 +697,9 @@ def test_pv():
     s.weiter(minuten=36)
     pruefe(ir(s) == ["heizen_24"] and s.s("input_number.pv_starttemp") == "21.5", "Wärmeprüfung nach 40 min bestanden (kein erneutes Senden), neue Referenz 21,5 °C")
     s.set("sensor.raum", 24.0)
+    s.weiter(sekunden=30)  # seit 1.8.0 liest das 30-s-Raster die Raumtemperatur (kein eigener Auslöser mehr)
     pruefe(ir(s)[-1] == "heizen_24_off" and s.s("input_boolean.pv_f_heizbefehl") == "off" and s.s("timer.pv_t_schaltpause") == "active" and bt(s)[0] == "off",
-           "Ziel 24 °C erreicht: Klima-Pause, Heizkörper bleiben geschlossen")
+           "Ziel 24 °C erreicht: spätestens nach 30 s Klima-Pause, Heizkörper bleiben geschlossen")
     s.set("sensor.raum", 23.0)
     s.weiter(minuten=11)
     pruefe(ir(s)[-1] == "heizen_24" and ir(s).count("heizen_24") == 2, "Raum fällt auf 23 °C: nach Schaltpause und erneuter Bestätigung heizt die Klima wieder")
@@ -705,6 +710,24 @@ def test_pv():
     pruefe(a == "heizen_24" and ir(s)[-1] == "heizen_24_off" and s.s("input_boolean.pv_f_regelung") == "off",
            "Netzbezug > 300 W wird 10 min toleriert, dann endet PV-Heizen")
     pruefe(bt(s)[0] == "heat" and s.s("timer.pv_t_sperre") == "active", "Raumheizung übernimmt sofort wieder; 30-min-Wiederanlaufsperre")
+
+    # Raumfühler meldet nur selten (wie SNZB-02P mit 1 °C Schwelle / stündlich): kein neuer Messwert im Prüffenster → verlängern statt beenden
+    s = pv_start()
+    s.herzschlag.remove("sensor.raum")
+    s.weiter(minuten=5)
+    pruefe(ir(s) == ["heizen_24"] and s.s("input_boolean.pv_f_heizbefehl") == "on", "Seltener Raumfühler: PV-Heizen startet normal")
+    s.weiter(minuten=41)
+    pruefe(s.s("input_boolean.pv_f_heizbefehl") == "on" and s.s("timer.pv_t_waermepruefung") == "active" and s.s("input_boolean.pv_f_regelung") == "on"
+           and s.s("input_number.pv_starttemp") == "21.0" and ir(s) == ["heizen_24"],
+           "Kein Messwert im Prüffenster: Wärmeprüfung verlängert (Referenz bleibt), PV-Heizen läuft weiter – vorher Abbruch")
+    s.set("sensor.raum", 21.5)
+    s.weiter(minuten=40)
+    pruefe(s.s("input_number.pv_starttemp") == "21.5" and s.s("input_boolean.pv_f_heizbefehl") == "on",
+           "Fühler meldet später 21,5 °C: Wärmeprüfung bestanden, neue Referenz")
+    s.herzschlag.append("sensor.raum")
+    s.weiter(minuten=41)
+    pruefe(ir(s)[-1] == "heizen_24_off" and s.s("input_boolean.pv_f_regelung") == "off" and s.s("timer.pv_t_sperre") == "active",
+           "Fühler meldet regelmäßig, aber keine Erwärmung: PV-Heizen endet wie bisher (Wiederanlaufsperre)")
 
     s = pv_start()
     s.weiter(minuten=6)
@@ -783,8 +806,394 @@ def test_pv():
     pruefe(ir(s) == [] and "Sicherheitsautomation deaktiviert" in s.s("input_text.pv_status"), "Kein Start, wenn die Klimaautomatik ausgeschaltet ist")
 
 
+# =============================================================================== Auslöser (Prüfung 26.11.2026)
+def auto(s, eid):
+    return next(a for a in s.autos if a.entity_id == eid)
+
+
+def test_ausloeser():
+    titel("Auslöser – keine unnötigen Läufe (Bausteine 1.8.0)")
+    # PV: Energie- und Raumdaten lösen keinen eigenen Lauf aus, das 30-s-Raster liest sie
+    s = raum(zeit(0, 12), klima=True, pv=True, temp=21.0, aussen=10.0)
+    s.weiter(sekunden=15)
+    pv, kl, rh = auto(s, "automation.pv"), auto(s, "automation.kl"), auto(s, "automation.rh")
+    n0 = pv.laeufe
+    for w in (1400, 1300, 1250, 1600, 1550):
+        s.set("sensor.netz", w)
+    s.set("sensor.soc", 97)
+    s.set("sensor.aussen", 10.4)
+    pruefe(pv.laeufe == n0, f"PV: 5 Netz-, 1 Akku- und 1 Außenwert ohne eigenen Lauf ({pv.laeufe - n0} Läufe)")
+    s.weiter(sekunden=15)
+    pruefe(pv.laeufe == n0 and "PV-Heizfreigabe ausgeschaltet" in s.s("input_text.pv_status"),
+           f"PV: das 30-s-Raster prüft die neuen Daten, startet aber keinen Lauf, solange sich nichts ändert ({pv.laeufe - n0} Läufe, seit 1.9.0)")
+    # PV: Läufe der Heizung und der Klimaautomatik (nur „zuletzt ausgelöst“ ändert sich) stoßen PV nicht mehr an
+    n0, k0, r0 = pv.laeufe, kl.laeufe, rh.laeufe
+    s.set("sensor.raum", 21.3)
+    pruefe(kl.laeufe > k0 and rh.laeufe > r0 and pv.laeufe == n0,
+           f"PV: neuer Raumwert lässt Heizung ({rh.laeufe - r0}) und Klima ({kl.laeufe - k0}) laufen, PV nicht ({pv.laeufe - n0})")
+    s.set("automation.kl", "off")
+    pruefe(pv.laeufe == n0 + 1, "PV: Klimaautomatik ausgeschaltet → PV reagiert sofort (echter Zustandswechsel)")
+    s.set("automation.kl", "on")
+    n0 = pv.laeufe
+    s.set("input_boolean.pv_f_heizfreigabe", "on")
+    pruefe(pv.laeufe == n0 + 1 and s.s("timer.pv_t_startfrist") == "active", "PV: Freigabe einschalten wirkt sofort (Startbestätigung läuft)")
+    # PV: eine Stunde im Leerlauf (keine Freigabe) – nur das 30-s-Raster läuft
+    s = raum(zeit(0, 12), klima=True, pv=True, temp=21.0, aussen=10.0)
+    pv = auto(s, "automation.pv")
+    s.weiter(sekunden=30)  # erster Takt schreibt den Anfangsstatus (leer → „Blockiert: PV-Heizfreigabe ausgeschaltet“)
+    pruefe(s.s("input_text.pv_status") == "Blockiert: PV-Heizfreigabe ausgeschaltet", "PV: erster Rastertakt setzt den Anfangsstatus")
+    n0 = pv.laeufe
+    for i in range(60):
+        s.set("sensor.netz", 1400 + (i % 7) * 10)
+        s.set("climate.bt", None, hvac_action="heating" if i % 2 else "idle")
+        s.weiter(minuten=1)
+    pruefe(pv.laeufe - n0 == 0, f"PV: 1 h Leerlauf mit 60 Netzwerten und 60 Thermostat-Meldungen = {pv.laeufe - n0} Läufe (1.8.0: 120, davor > 240)")
+
+    # Klima: Raumtemperatur aus dem Better Thermostat nur bei neuer Temperatur
+    s = raum(zeit(0, 12), klima=True, temp=21.0, aussen=20.0, kl_extra=dict(raumfuehler="climate.bt"))
+    kl = auto(s, "automation.kl")
+    k0 = kl.laeufe
+    s.set("climate.bt", None, hvac_action="heating")
+    s.set("climate.bt", None, window_open=True)
+    s.set("climate.bt", None, window_open=False)
+    pruefe(kl.laeufe == k0, f"Klima: andere Attribute des Better Thermostat lösen nichts aus ({kl.laeufe - k0} Läufe)")
+    s.set("climate.bt", None, current_temperature=21.4)
+    pruefe(kl.laeufe == k0 + 1, "Klima: neue Raumtemperatur am Better Thermostat → genau ein Lauf")
+    # Klima: Außentemperatur nur beim Überschreiten von „Kühlen erst ab“ (16 °C)
+    k0 = kl.laeufe
+    s.set("sensor.aussen", 20.3)
+    s.set("sensor.aussen", 18.0)
+    pruefe(kl.laeufe == k0, "Klima: Außentemperatur ändert sich oberhalb von 16 °C → kein Lauf")
+    s.set("sensor.aussen", 15.5)
+    s.set("sensor.aussen", 14.0)
+    pruefe(kl.laeufe == k0 + 1, "Klima: Außentemperatur fällt unter 16 °C → genau ein Lauf")
+    s.set("sensor.aussen", 16.5)
+    pruefe(kl.laeufe == k0 + 2, "Klima: Außentemperatur steigt über 16 °C → genau ein Lauf")
+    # Klima: Kühlen sperrt weiterhin, wenn es draußen unter die Schwelle fällt
+    s = raum(zeit(0, 14), klima=True, temp=23.5, aussen=20.0, profil="Sommer")
+    s.set("input_select.kmodus", "Automatik Kühlen")
+    a = ir(s)
+    s.set("sensor.aussen", 15.0)
+    pruefe(len(a) > 0 and s.s("input_boolean.kaktiv") == "off", "Klima: kühlt bei 23,5 °C, fällt es draußen unter 16 °C → Klimaanlage aus (Sperre)")
+
+    # Raumheizung: Außentemperatur nur beim Überschreiten der Außensperre (20 °C)
+    s = raum(zeit(0, 17))
+    rh = auto(s, "automation.rh")
+    r0 = rh.laeufe
+    for w in (8.4, 9.1, 12.0, 19.5):
+        s.set("sensor.aussen", w)
+    pruefe(rh.laeufe == r0 and bt(s)[1] == 22.0, f"Heizung: 4 Außenwerte unter 20 °C ohne Lauf ({rh.laeufe - r0}), Heizphase 22 °C bleibt")
+    s.set("sensor.aussen", 20.5)
+    pruefe(rh.laeufe == r0 + 1 and bt(s)[1] == 5.0, "Heizung: über 20 °C → ein Lauf, Außensperre (Frostschutz)")
+    s.set("sensor.aussen", 22.0)
+    s.set("sensor.aussen", 19.0)
+    pruefe(rh.laeufe == r0 + 2 and bt(s)[1] == 22.0, "Heizung: wieder unter 20 °C → ein Lauf, Heizphase 22 °C")
+    s = raum(zeit(0, 17), extra=dict(aussensperre_aktiv=False))
+    rh = auto(s, "automation.rh")
+    r0 = rh.laeufe
+    for w in (8.4, 21.0, 25.0, 9.0):
+        s.set("sensor.aussen", w)
+    pruefe(rh.laeufe == r0 and bt(s)[1] == 22.0, "Heizung ohne Außensperre: Außentemperatur löst gar nichts aus")
+
+
+# =============================================================================== Vorprüfung 30-s-Raster / Minutenprüfung (Bausteine 1.9.0, 04.12.2026)
+def test_raster_vorpruefung():
+    titel("Vorprüfung: Leerläufe starten nicht (Bausteine 1.9.0, Datenbankschonung)")
+    # Gesperrt (Akku unter 95 %): Raster prüft weiter, startet aber erst, wenn sich etwas ändert
+    s = raum(zeit(0, 12), klima=True, pv=True, temp=21.0, aussen=10.0)
+    pv = auto(s, "automation.pv")
+    s.set("sensor.soc", 80)
+    s.set("input_boolean.pv_f_heizfreigabe", "on")
+    pruefe(s.s("input_text.pv_status") == "Blockiert: Akku unter 95 Prozent", "Freigabe ein bei 80 % Akku: sofort Status „Blockiert: Akku unter 95 Prozent“")
+    n0 = pv.laeufe
+    s.weiter(minuten=10)
+    pruefe(pv.laeufe == n0 and s.s("input_text.pv_status") == "Blockiert: Akku unter 95 Prozent",
+           f"10 min gesperrt: {pv.laeufe - n0} Rasterläufe (1.8.0: 20), Status bleibt")
+    s.set("sensor.soc", 97)
+    s.weiter(sekunden=30)
+    pruefe(pv.laeufe == n0 + 1 and s.s("timer.pv_t_startfrist") == "active" and "5 Minuten bestaetigen" in s.s("input_text.pv_status"),
+           "Akku 97 %: der nächste Rastertakt startet genau einen Lauf, Startbestätigung läuft")
+    n1 = pv.laeufe
+    s.weiter(minuten=3)
+    pruefe(pv.laeufe == n1 and s.s("timer.pv_t_startfrist") == "active", f"Laufende Startbestätigung ohne Änderung: {pv.laeufe - n1} Rasterläufe")
+    s.set("sensor.netz", 200)
+    s.weiter(sekunden=30)
+    pruefe(pv.laeufe == n1 + 1 and s.s("timer.pv_t_startfrist") == "idle" and "Nicht genug Netzeinspeisung" in s.s("input_text.pv_status") and ir(s) == [],
+           "Einspeisung bricht ein: nächster Takt läuft, Startbestätigung wird zurückgesetzt, kein Start")
+    n2 = pv.laeufe
+    s.weiter(minuten=5)
+    pruefe(pv.laeufe == n2, f"Danach wieder gesperrt ohne Änderung: {pv.laeufe - n2} Rasterläufe")
+    s.set("sensor.netz", 1500)
+    s.weiter(sekunden=30)
+    s.weiter(minuten=6)
+    pruefe(ir(s) == ["heizen_24"] and s.s("input_boolean.pv_f_regelung") == "on", "Einspeisung wieder da: Startbestätigung, Heizkörper zu, Klima heizt wie bisher")
+    # PV heizt: Raster läuft weiter jeden Takt (befristete Freigabe), Klima-Minutenprüfung ebenfalls
+    pv, kl = auto(s, "automation.pv"), auto(s, "automation.kl")
+    n3, k3 = pv.laeufe, kl.laeufe
+    s.weiter(minuten=5)
+    pruefe(pv.laeufe - n3 >= 10 and s.s("timer.pv_t_freigabe") == "active" and bt(s)[0] == "off",
+           f"PV heizt: Raster läuft weiter alle 30 s ({pv.laeufe - n3} Läufe in 5 min), befristete Freigabe aktiv, Heizkörper zu")
+    pruefe(kl.laeufe - k3 >= 5, f"PV heizt: Minutenprüfung der Klimaautomatik läuft weiter ({kl.laeufe - k3} Läufe in 5 min)")
+    # Klima: ohne PV-Heizbefehl startet die Minutenprüfung nicht
+    s = raum(zeit(0, 12), klima=True, pv=True, temp=21.0, aussen=10.0)
+    kl = auto(s, "automation.kl")
+    k0 = kl.laeufe
+    s.weiter(minuten=10)
+    pruefe(kl.laeufe == k0, f"Klima: 10 min ohne PV-Heizbefehl = {kl.laeufe - k0} Läufe (1.8.0: 10)")
+    # PV-Automation hängt, bleibt aber eingeschaltet: Minutenprüfung erkennt die abgelaufene Freigabe und schaltet die Klima ab
+    s = pv_start()
+    s.weiter(minuten=6)
+    s.autos = [a for a in s.autos if a.entity_id != "automation.pv"]
+    s.weiter(minuten=5)
+    pruefe(ir(s)[-1] == "power_off" and s.s("input_boolean.pv_f_heizbefehl") == "off" and "hz_pv_notrueckgabe_test" in s.meldungen and bt(s)[0] == "heat",
+           "PV hängt (Automation bleibt an): Minutenprüfung schaltet die Klima ab, meldet es, Heizkörper wieder frei")
+
+
+STANDORT = dict(standort_aktiv=True, standort_personen=["person.anna", "person.ben"], standort_zonen=["zone.arbeit", "zone.schule"],
+                standort_merker="input_text.standort", standort_anwesend="input_boolean.anwesend")
+
+
+def standort_raum(start, *, anna="home", ben="home", extra=None, merker=""):
+    def vor(s):
+        s.zustand("zone.arbeit", "0", friendly_name="Arbeit")
+        s.zustand("zone.schule", "0", friendly_name="Schule")
+        s.zustand("zone.sportplatz", "0", friendly_name="Sportplatz")
+        s.zustand("person.anna", anna, latitude=50.0)
+        s.zustand("person.ben", ben, latitude=50.0)
+        s.zustand("input_text.standort", merker)
+        s.zustand("input_boolean.anwesend", "on")
+    return raum(start, extra=dict(STANDORT, **(extra or {})), vor_start=vor)
+
+
+def grund(s):
+    return dict(x.split("=", 1) for x in s.s("input_text.status").split("|") if "=" in x).get("g")
+
+
+def test_standort():
+    titel("Raumheizung 6 – Heizen nach Standort (alle Personen weg → Absenktemperatur des Profils)")
+    s = standort_raum(zeit(0, 5, 30))
+    s.weiter(bis="06:00")
+    pruefe(bt(s)[1] == 22.0 and s.s("input_text.standort").startswith("f=0;anna=H") and "|o=da" in s.s("input_text.status"),
+           "Mo 06:00, beide zuhause: Heizphase 22 °C, Merker angelegt, Status „da“")
+    s.weiter(minuten=10)
+    s.set("person.anna", "not_home")
+    s.weiter(minuten=5)
+    s.set("person.ben", "not_home")
+    pruefe(bt(s)[1] == 22.0, "06:10 Anna und 06:15 Ben unterwegs: zunächst weiter 22 °C (Wartezeit 30 min)")
+    s.weiter(minuten=29)
+    a = bt(s)[1]
+    s.weiter(minuten=2)
+    pruefe(a == 22.0 and bt(s)[1] == 16.0 and grund(s) == "Abwesend" and s.s("input_boolean.anwesend") == "off" and "|o=weg" in s.s("input_text.status"),
+           "06:44 noch 22 °C, 06:46 (30 min nach dem Letzten) Absenkung 16 °C, Betrieb „Abwesend“, Anwesenheits-Helfer aus")
+    k = n(s, "climate.set_temperature")
+    l0 = s.autos[0].laeufe
+    s.set("person.anna", "not_home", latitude=50.1)
+    pruefe(s.autos[0].laeufe == l0, "Neue GPS-Position ohne Zustandswechsel löst keinen Lauf aus")
+    s.set("person.anna", "Arbeit")
+    s.weiter(minuten=10)
+    s.set("person.ben", "home")
+    pruefe(bt(s)[1] == 22.0 and s.s("input_boolean.anwesend") == "on", "Anna auf Arbeit, 07:00 Ben zurück: sofort wieder Heizplan 22 °C")
+    s.weiter(bis="08:00")
+    s.weiter(minuten=10)
+    s.set("person.ben", "Schule")
+    pruefe(bt(s)[1] == 16.0, "08:00 Absenkung laut Plan, 08:10 Ben in der Schule: bleibt 16 °C")
+    s.weiter(bis="16:00")
+    pruefe(bt(s)[1] == 16.0 and grund(s) == "Abwesend", "16:00 Heizphase beginnt, beide auf Arbeit/Schule: bleibt 16 °C (Abwesend)")
+    s.weiter(minuten=30)
+    s.set("person.anna", "not_home")
+    pruefe(bt(s)[1] == 22.0 and grund(s) == "Heizphase", "16:30 Anna verlässt die Arbeit (Heimweg): sofort 22 °C")
+    s.weiter(minuten=119)
+    a = bt(s)[1]
+    s.weiter(minuten=2)
+    pruefe(a == 22.0 and bt(s)[1] == 16.0, "Heimweg ohne Ankunft: nach 2 Stunden (18:30) wieder Absenkung")
+    s.set("person.anna", "home")
+    pruefe(bt(s)[1] == 22.0, "18:31 Anna zuhause: 22 °C")
+    s.set("person.anna", "unknown")
+    s.weiter(minuten=60)
+    pruefe(bt(s)[1] == 22.0 and "anna=H" in s.s("input_text.standort"), "Kein Standort (unknown) eine Stunde lang: letzter Stand „zuhause“ gilt weiter")
+    s.set("person.anna", "home")
+    s.set("person.anna", "not_home")
+    s.weiter(minuten=20)
+    s.set("person.anna", "home")
+    s.weiter(minuten=20)
+    pruefe(bt(s)[1] == 22.0 and n(s, "climate.set_temperature") >= k, "Kurzer Weg (20 min unterwegs): Heizung bleibt unverändert 22 °C")
+    s.set("person.anna", "not_home")
+    s.weiter(minuten=15)
+    s.start()
+    s.weiter(minuten=16)
+    pruefe(bt(s)[1] == 16.0, "Neustart während der Wartezeit: Frist steht im Merker, Absenkung trotzdem 30 min nach dem Verlassen")
+    s.set("person.anna", "Sportplatz")
+    s.weiter(minuten=5)
+    s.set("person.anna", "not_home")
+    pruefe(bt(s)[1] == 16.0, "Nicht gewählte Zone (Sportplatz) zählt als unterwegs: kein Heimweg beim Verlassen")
+    s.set("input_number.boost", "23.0")
+    pruefe(bt(s)[1] == 23.0, "Boost hat Vorrang vor „alle weg“")
+    s.set("input_number.boost", "5.0")
+    s.set("input_select.profil", "Aus")
+    pruefe(bt(s)[1] == 5.0, "Profil Aus hat Vorrang (Frostschutz)")
+    s.set("input_select.profil", "Komfort")
+    s.set("binary_sensor.f1", "on")
+    s.weiter(minuten=2)
+    pruefe(bt(s)[0] == "off", "Offenes Fenster hat Vorrang (Heizpause)")
+    s.set("binary_sensor.f1", "off")
+    s.weiter(minuten=3)
+    pruefe(bt(s) == ("heat", 16.0), "Fenster zu: wieder 16 °C, da beide weg")
+
+    # Gemeinsamer Raum: einer zuhause reicht
+    s = standort_raum(zeit(1, 15, 50), anna="Arbeit", ben="home")
+    s.weiter(bis="16:00")
+    pruefe(bt(s)[1] == 22.0, "Di 16:00 Anna auf Arbeit, Ben zuhause: Heizphase 22 °C")
+    s.set("person.ben", "Schule")
+    pruefe(bt(s)[1] == 16.0 and s.s("input_boolean.anwesend") == "off", "Ben kommt in der Schule an (beide an Arbeit/Schule): sofort 16 °C")
+
+    # Wartezeit länger als Heimweg: nach dem Heimweg trotzdem sofort absenken
+    s = standort_raum(zeit(2, 15, 0), anna="Arbeit", ben="Schule", extra=dict(standort_wartezeit=180, standort_heimweg=30))
+    s.weiter(bis="16:05")
+    s.set("person.anna", "not_home")
+    s.weiter(minuten=29)
+    a = bt(s)[1]
+    s.weiter(minuten=2)
+    pruefe(a == 22.0 and bt(s)[1] == 16.0, "Heimweg 30 min (Wartezeit 180 min): nach Ablauf des Heimwegs sofort Absenkung")
+
+    # Ohne Funktion (Standard) ändert sich nichts
+    s = standort_raum(zeit(0, 15, 50), anna="Arbeit", ben="Schule", extra=dict(standort_aktiv=False))
+    s.weiter(bis="16:00")
+    pruefe(bt(s)[1] == 22.0 and s.s("input_text.standort") == "" and "|o=|" in s.s("input_text.status"),
+           "Funktion aus (Standard): Heizplan unverändert, Merker unberührt")
+
+
+# =============================================================================== Geräte anderer Bauart (nur öffentliche Fassung)
+def thermostat(**attrs):
+    """Raumthermostat ohne Better Thermostat: ersetzt climate.bt durch ein Gerät mit eigenen Betriebsarten und Grenzen."""
+    def vor(s):
+        s.z.pop("climate.bt")
+        s.zustand("climate.bt", "heat", **dict(dict(temperature=16.0, current_temperature=19.0, hvac_action="idle"), **attrs))
+    return vor
+
+
+def test_andere_thermostate():
+    titel("Geräte 1 – Thermostate anderer Bauart statt Better Thermostat")
+    # a) kein „Aus“, mindestens 7 °C, nur ganze Grad
+    s = raum(zeit(0, 5), extra=dict(komfort_soll=21.5), vor_start=thermostat(hvac_modes=["auto", "heat"], min_temp=7, max_temp=30, target_temp_step=1))
+    k = n(s, "climate.set_temperature")
+    s.weiter(bis="07:55")
+    pruefe(bt(s) == ("heat", 22.0) and n(s, "climate.set_temperature") == k + 1, "Nur ganze Grad: 21,5 °C → 22 °C, genau einmal gesendet (keine Wiederholung)")
+    s = raum(zeit(0, 6, 30), vor_start=thermostat(hvac_modes=["auto", "heat"], min_temp=7, max_temp=30, target_temp_step=1))
+    s.set("binary_sensor.f1", "on")
+    s.weiter(minuten=6)
+    k = n(s, "climate.set_temperature")
+    pruefe(bt(s) == ("heat", 7.0) and "|h=off|" in s.s("input_text.status"), "Ohne „Aus“: Fenster offen → Frostschutz, hier die Mindesttemperatur 7 °C des Geräts")
+    s.weiter(minuten=20)
+    pruefe(n(s, "climate.set_temperature") == k, "… und kein wiederholtes Senden, solange das Fenster offen ist")
+    s.set("binary_sensor.f1", "off")
+    s.weiter(minuten=5)
+    pruefe(bt(s) == ("heat", 22.0), "Fenster zu: wieder 22 °C")
+    s.set("input_select.profil", "Aus")
+    s.weiter(minuten=1)
+    pruefe(bt(s) == ("heat", 7.0), "Profil Aus: Frostschutz 5 °C → 7 °C (tiefer nimmt das Gerät nicht an)")
+    # b) übernimmt die Betriebsart nicht mit der Temperatur und meldet ausgeschaltet keine Solltemperatur
+    s = raum(zeit(0, 6, 30), vor_start=thermostat(hvac_modes=["off", "heat"], min_temp=5, max_temp=30, target_temp_step=0.5, sim_modus_getrennt=True, sim_aus_soll=None))
+    s.set("binary_sensor.f1", "on")
+    s.weiter(minuten=6)
+    k = len(s.rufe)
+    pruefe(bt(s) == ("off", None), "Betriebsart wird getrennt gesetzt: Fenster offen → Aus")
+    s.weiter(minuten=20)
+    pruefe(not [r for r in s.rufe[k:] if r[2].startswith("climate.")], "Ausgeschaltet ohne gemeldete Solltemperatur: kein wiederholtes Senden")
+    s.set("binary_sensor.f1", "off")
+    s.weiter(minuten=5)
+    pruefe(bt(s) == ("heat", 22.0), "Fenster zu: Heizen mit 22 °C")
+    # c) nur „auto“ und „off“
+    s = raum(zeit(0, 5, 59), vor_start=thermostat(hvac_modes=["off", "auto"], min_temp=5, max_temp=30))
+    s.weiter(minuten=2)
+    pruefe(bt(s) == ("auto", 22.0), "Thermostat kennt kein „heat“: Heizen im Modus auto mit 22 °C")
+
+    # d) PV-Heizen: Heizkörperthermostate, die bei „Aus“ keine Temperatur melden bzw. mindestens 7 °C haben
+    def trvs_andere(sim, eid, alt, neu):
+        if eid == "climate.bt" and (alt is None or alt.state != neu.state) and neu.state in ("off", "heat"):
+            aus = neu.state == "off"
+            sim.setze("climate.trv1", "off" if aus else "heat", temperature=None if aus else 21.0)
+            sim.setze("climate.trv2", "heat", temperature=7.0 if aus else 21.0)
+            for v in ("sensor.v1", "sensor.v2"):
+                sim.setze(v, "0" if aus else "100")
+
+    def vor(s):
+        s.zustand("climate.trv1", "heat", temperature=21.0, min_temp=5)
+        s.zustand("climate.trv2", "heat", temperature=21.0, min_temp=7)
+        s.modelle.append(trvs_andere)
+    s = pv_start(trv=False, vor_start=vor)
+    s.weiter(minuten=7)
+    pruefe(ir(s) == ["heizen_24"] and s.s("input_boolean.pv_f_regelung") == "on",
+           "PV-Heizen startet auch mit Heizkörperthermostaten, die ausgeschaltet keine Temperatur melden oder mindestens 7 °C haben")
+    s.set("climate.trv2", temperature=21.0)
+    s.weiter(minuten=1)
+    pruefe(ir(s)[-1] == "heizen_24_off", "… und endet, sobald ein Heizkörper wieder geöffnet wird")
+
+    # e) PV-Heizen ohne Better Thermostat: Das Raumthermostat ist selbst der Heizkörper; einmal mit, einmal ohne „Aus“
+    for modi, wie in ((["off", "heat"], "mit „Aus“"), (["heat", "auto"], "ohne „Aus“")):
+        s = pv_start(trv=False, vor_start=thermostat(hvac_modes=modi, min_temp=5, max_temp=30, target_temp_step=0.5),
+                     pv_extra=dict(heizkoerper=["climate.bt"], ventile=[]))
+        s.weiter(minuten=7)
+        pruefe(ir(s) == ["heizen_24"] and (bt(s)[0] == "off" or bt(s)[1] == 5.0), f"PV-Heizen mit einem einzelnen Heizkörperthermostat {wie}: Heizkörper zu, Klimaanlage heizt")
+        s.set("input_boolean.pv_f_heizfreigabe", "off")
+        s.weiter(minuten=2)
+        pruefe(ir(s)[-1] == "heizen_24_off" and bt(s)[0] == "heat" and bt(s)[1] > 5, "… PV beendet: Heizkörper übernimmt wieder")
+
+
+KG = dict(klima_sender="climate.kg", ir_geraet="klimageraet", befehl_kuehlen="cool_{stufe}", befehl_kuehlen_zusatz="", befehl_aus="off",
+          befehl_heizen="heat_{stufe}", befehl_heizen_aus="off")
+
+
+def kg(s):
+    return s.s("climate.kg"), s.attr("climate.kg", "temperature")
+
+
+def test_klimageraet():
+    titel("Geräte 2 – Klimagerät aus Home Assistant (climate, z. B. WLAN) statt IR-Sender")
+
+    def vor(s):
+        s.zustand("climate.kg", "off", temperature=24.0, hvac_modes=["off", "cool", "heat", "dry", "fan_only"], min_temp=18, max_temp=30, target_temp_step=1)
+    s = raum(zeit(0, 13), klima=True, temp=25.0, aussen=28.0, profil="Sommer", kl_extra=KG, vor_start=vor)
+    s.set("input_select.kmodus", "Automatik Kühlen")
+    s.weiter(minuten=2)
+    pruefe(kg(s) == ("cool", 18.0) and s.s("input_boolean.kaktiv") == "on" and not ir(s),
+           "Automatik bei 25 °C: Klimagerät kühlt (Stufe 17 → 18 °C, tiefer kann das Gerät nicht), kein IR-Befehl")
+    s.set("binary_sensor.f1", "on")
+    s.weiter(minuten=5)
+    pruefe(kg(s)[0] == "off", "Fenster offen: Klimagerät aus")
+    s.set("binary_sensor.f1", "off")
+    s.weiter(minuten=5)
+    pruefe(kg(s)[0] == "cool", "Fenster zu: Klimagerät kühlt wieder")
+    s.set("input_number.kmanuell", "21.0")
+    s.set("input_select.kmodus", "Manuell Kühlen")
+    s.weiter(minuten=1)
+    pruefe(kg(s) == ("cool", 21.0), "Manuell 21 °C: direkt gesetzt")
+    s.set("input_select.kmodus", "Aus")
+    s.weiter(minuten=1)
+    pruefe(kg(s)[0] == "off" and s.s("input_boolean.kaktiv") == "off", "Modus Aus: Klimagerät aus")
+    s.set("climate.kg", "unavailable")
+    s.set("input_number.kmanuell", "20.0")
+    s.weiter(minuten=1)
+    pruefe("Klimagerät climate.kg ist nicht erreichbar" in s.meldungen.get("hz_klima_ir_test", {}).get("message", "") and s.s("input_boolean.kaktiv") == "off",
+           "Klimagerät nicht erreichbar: ehrliche Meldung, kein vorgetäuschter Erfolg")
+
+    s = pv_start(kl_extra=KG, vor_start=vor)
+    s.weiter(minuten=7)
+    pruefe(kg(s) == ("heat", 24.0) and s.s("input_boolean.pv_f_heizbefehl") == "on" and bt(s)[0] == "off" and not ir(s),
+           "PV-Heizen: Heizkörper zu, Klimagerät heizt mit 24 °C (ohne IR)")
+    s.set("sensor.soc", 50)
+    s.weiter(minuten=2)
+    pruefe(kg(s)[0] == "off" and s.s("input_boolean.pv_f_heizbefehl") == "off" and bt(s)[0] == "heat", "Speicher leer: Klimagerät aus, Heizkörper übernehmen wieder")
+    s = pv_start(kl_extra=KG, vor_start=vor)
+    s.weiter(minuten=2)
+    s.set("climate.kg", "unavailable")
+    s.weiter(minuten=8)
+    pruefe(s.s("input_boolean.pv_f_heizbefehl") == "off" and bt(s)[0] == "heat" and "nicht verfuegbar" in s.s("input_text.pv_status"),
+           "Klimagerät nicht erreichbar: PV-Heizen startet nicht, Heizung läuft normal")
+
+
 if __name__ == "__main__":
-    for t in (test_zeitplan, test_tagesprogramme, test_vorheizen, test_termine, test_fenster, test_boost, test_prioritaeten, test_klima, test_pv, test_geraetewechsel):
+    for t in (test_zeitplan, test_tagesprogramme, test_vorheizen, test_termine, test_fenster, test_boost, test_prioritaeten, test_klima, test_pv, test_geraetewechsel,
+              test_ausloeser, test_raster_vorpruefung, test_standort, test_andere_thermostate, test_klimageraet):
         t()
     titel("Sauberkeit der Läufe")
     warn = [w for s in SIMS for w in s.warnungen]

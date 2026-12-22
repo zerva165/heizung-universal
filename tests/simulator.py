@@ -2,7 +2,8 @@
 
 Bildet die für die Blueprints relevanten Teile von Home Assistant nach:
   * Zustände mit Attributen und Zeitstempeln, Helfer-Dienste, Timer mit Ablaufereignis
-  * Trigger: state (to/from/attribute/for), time, time_pattern, event (timer.finished), homeassistant start
+  * Trigger: state (to/from/attribute/for), numeric_state (above/below, nur beim Überschreiten), time, time_pattern, event (timer.finished), homeassistant start,
+    template (zu jeder vollen Minute ausgewertet, löst nur beim Wechsel von „falsch“ zu „wahr“ aus – wie now()-Vorlagen in Home Assistant)
   * Aktionen: variables, if/then/else, choose, condition, Dienstaufruf, stop, delay, wait_template, sequence, continue_on_error
   * Template-Umgebung: states(), is_state(), state_attr(), now(), today_at(), as_datetime(), as_timestamp(), float/int-Filter,
     Ergebnis-Typumwandlung wie in Home Assistant
@@ -80,6 +81,19 @@ def _liste(x):
     return x if isinstance(x, list) else [x]
 
 
+def _numerisch_erfuellt(t, zustand):
+    """numeric_state wie Home Assistant: Zahl nötig, above/below streng (größer als / kleiner als)."""
+    try:
+        wert = float(zustand.attributes.get(t["attribute"]) if "attribute" in t else zustand.state)
+    except (TypeError, ValueError):
+        return False
+    if t.get("above") is not None and not wert > float(t["above"]):
+        return False
+    if t.get("below") is not None and not wert < float(t["below"]):
+        return False
+    return True
+
+
 def _dauer(x):
     if isinstance(x, dict):
         return dt.timedelta(hours=float(x.get("hours", 0)), minutes=float(x.get("minutes", 0)), seconds=float(x.get("seconds", 0)))
@@ -137,6 +151,8 @@ class Automation:
         if not all(self.sim.bedingung(b, basis) for b in self.bedingungen):
             return
         self.laeufe += 1
+        # wie Home Assistant: jeder Lauf ändert das Attribut „zuletzt ausgelöst“ der Automation (reine Attributänderung, Zustand bleibt „on“)
+        self.sim.setze(self.entity_id, None, last_triggered=self.sim.jetzt.isoformat(), laeufe=self.laeufe)
         try:
             self._folge(self.aktionen, collections.ChainMap(basis), True)
         except _Stop:
@@ -214,6 +230,7 @@ class Sim:
         self.z, self.autos, self.schlange, self.wartend, self.timer = {}, [], [], [], {}
         self.rufe, self.ir, self.logbuch, self.meldungen, self.warnungen = [], [], [], {}, []
         self.modelle, self.herzschlag, self.ir_defekt = [], [], set()
+        self._vorlagen_trigger = {}
         self._tpl = {}
         protokoll = logging.getLogger(f"sim{id(self)}")
         protokoll.propagate = False
@@ -338,6 +355,12 @@ class Sim:
         alt_fuer_trigger = None if _neu else alt
         for auto in self.autos:
             for t in auto.trigger:
+                if t["trigger"] == "numeric_state" and eid in _liste(t.get("entity_id") or []):
+                    # wie Home Assistant: nur beim Wechsel von „Bedingung nicht erfüllt“ zu „erfüllt“
+                    if _numerisch_erfuellt(t, neu) and not (alt_fuer_trigger is not None and _numerisch_erfuellt(t, alt_fuer_trigger)):
+                        self.schlange.append((auto, {"id": t.get("id"), "platform": "numeric_state", "entity_id": eid,
+                                                     "from_state": alt_fuer_trigger, "to_state": neu}))
+                    continue
                 if t["trigger"] != "state" or eid not in _liste(t.get("entity_id") or []):
                     continue
                 if "attribute" in t:
@@ -379,6 +402,14 @@ class Sim:
                 raise SimFehler("Endlosschleife in der Trigger-Warteschlange")
 
     # ------------------------------------------------------------ Dienste
+    def _thermostat(self, e, modus, soll):
+        """Betriebsart und/oder Solltemperatur setzen. sim_aus_soll: was das Gerät bei „Aus“ als Solltemperatur meldet (z. B. None)."""
+        a = self.z[e].attributes
+        attrs = {} if soll is None else {"temperature": soll}
+        if (modus or self.s(e)) == "off" and "sim_aus_soll" in a:
+            attrs = {"temperature": a["sim_aus_soll"]}
+        self.setze(e, modus, **attrs)
+
     def dienst(self, name, ziele, daten, quelle=None):
         self.rufe.append((self.jetzt, quelle.entity_id if quelle else "test", name, tuple(ziele), daten))
         if name == "persistent_notification.create":
@@ -417,7 +448,19 @@ class Sim:
                 self.timer.pop(e, None)
                 self.setze(e, "idle")
             elif name == "climate.set_temperature":
-                self.setze(e, daten.get("hvac_mode"), temperature=float(daten["temperature"]))
+                a, modus, soll = self.z[e].attributes, daten.get("hvac_mode"), float(daten["temperature"])
+                # wie Home Assistant: unbekannte Betriebsart oder Temperatur außerhalb des Bereichs wird abgelehnt
+                if modus and "hvac_modes" in a and modus not in a["hvac_modes"]:
+                    raise SimFehler(f"{e}: Betriebsart {modus!r} gibt es nicht ({a['hvac_modes']})")
+                if not float(a.get("min_temp", -99)) <= soll <= float(a.get("max_temp", 99)):
+                    raise SimFehler(f"{e}: Temperatur {soll} außerhalb {a.get('min_temp')}–{a.get('max_temp')}")
+                if a.get("target_temp_step"):  # das Gerät rundet selbst auf seine Schrittweite
+                    soll = round(round(soll / float(a["target_temp_step"])) * float(a["target_temp_step"]), 2)
+                self._thermostat(e, None if a.get("sim_modus_getrennt") else modus, soll)
+            elif name == "climate.set_hvac_mode":
+                if daten["hvac_mode"] not in self.z[e].attributes.get("hvac_modes", ["heat", "off"]):
+                    raise SimFehler(f"{e}: Betriebsart {daten['hvac_mode']!r} gibt es nicht")
+                self._thermostat(e, daten["hvac_mode"], None)
             elif name == "remote.send_command":
                 if daten["command"] in self.ir_defekt or self.s(e) != "on":
                     raise SimFehler(f"IR-Senden fehlgeschlagen: {daten['command']}")
@@ -470,6 +513,16 @@ class Sim:
                         self.schlange.append((auto, {"id": t.get("id"), "platform": "time_pattern", "now": self.jetzt}))
                     elif "minutes" in t and self.jetzt.second == 0 and self.jetzt.minute % int(str(t["minutes"]).lstrip("/")) == 0:
                         self.schlange.append((auto, {"id": t.get("id"), "platform": "time_pattern", "now": self.jetzt}))
+        if self.jetzt.second == 0:
+            for auto in self.autos:
+                for i, t in enumerate(auto.trigger):
+                    if t["trigger"] != "template":
+                        continue
+                    wert = self.roh(t["value_template"], dict(auto.trigger_variablen)).strip().lower() == "true"
+                    schluessel = (id(auto), i)
+                    if wert and self._vorlagen_trigger.get(schluessel) is False:
+                        self.schlange.append((auto, {"id": t.get("id"), "platform": "template", "now": self.jetzt}))
+                    self._vorlagen_trigger[schluessel] = wert
         self.leere()
 
     def weiter(self, minuten=0, sekunden=0, bis=None):

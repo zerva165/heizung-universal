@@ -67,12 +67,13 @@ def inputs():
                 "Kurze Kennung ohne Leer- und Sonderzeichen, z. B. `buero`. Wird nur für die festen IDs von "
                 "Meldungen verwendet. Der Einrichtungsassistent füllt sie automatisch."),
                 "default": "raum", "selector": {"text": {}}},
-            "better_thermostat": {"name": "Better Thermostat", "description": (
-                "Das Better Thermostat des Raums. Es ist das einzige Stellglied dieser Automation. Die zugehörigen "
-                "Heizkörperthermostate sind in den Better-Thermostat-Optionen hinterlegt."),
-                "selector": sel_entity("climate", integration="better_thermostat")},
+            "better_thermostat": {"name": "Thermostat des Raums", "description": (
+                "Empfohlen: das Better Thermostat des Raums (die Heizkörperthermostate sind dann in dessen Optionen hinterlegt). Möglich ist "
+                "jedes andere Thermostat (climate). Es ist das einzige Stellglied dieser Automation. Betriebsarten, Temperaturbereich und "
+                "Schrittweite des Geräts werden beachtet; kennt es kein „Aus“, gilt in Pausen die Frostschutz-Temperatur."),
+                "selector": sel_entity("climate")},
             "raumfuehler": {"name": "Externer Raumtemperaturfühler (optional)", "description": (
-                "Für Status, Karte und das optionale Vorheizen. Leer lassen = Raumtemperatur des Better Thermostat "
+                "Für Status, Karte und das optionale Vorheizen. Leer lassen = Raumtemperatur des Thermostats "
                 "verwenden (das ist i. d. R. derselbe Fühler)."),
                 "default": [], "selector": sel_entity("sensor", device_class="temperature")},
             "aussentemperatur": {"name": "Außentemperatur", "description": "Für die Außentemperatursperre.",
@@ -306,7 +307,7 @@ def inputs():
             "fenster_frist": {"name": "Ausfallfrist", "default": 10, "visible": {"field": "fenster_modus", "value": "eigen"},
                               "selector": sel_number(1, 60, 1, "min", "box")},
             "fenster_reaktion": {"name": "Heizungsreaktion auf offenes Fenster", "default": "blueprint", "selector": {"select": {"mode": "list", "options": [
-                {"value": "blueprint", "label": "Diese Automation pausiert das Better Thermostat (keine BT-Einstellung nötig)"},
+                {"value": "blueprint", "label": "Diese Automation pausiert das Thermostat (für jedes Thermostat)"},
                 {"value": "bt", "label": "Better Thermostat reagiert selbst (Fensterstatus-Helfer ist im BT als Fenstersensor eingetragen)"}]}}},
             "fenster_verzoegerung": {"name": "Heizpause beginnt nach", "default": 60, "visible": {"field": "fenster_reaktion", "value": "blueprint"}, "selector": sel_number(0, 600, 10, "s")},
             "fenster_nachlauf": {"name": "Weiterheizen nach dem Schließen nach", "default": 120, "visible": {"field": "fenster_reaktion", "value": "blueprint"}, "selector": sel_number(0, 900, 10, "s")},
@@ -323,6 +324,37 @@ def inputs():
                            "visible": {"field": "boost_aktiv", "value": True}, "selector": sel_entity("input_number")},
             "boost_timer": {"name": "Boost-Timer (Dauer im Timer, z. B. 2:00:00)", "default": [],
                             "visible": {"field": "boost_aktiv", "value": True}, "selector": sel_entity("timer")},
+        },
+    }
+    inp["standort"] = {
+        "name": "Heizen nach Standort (optional, Standard: aus)",
+        "icon": "mdi:map-marker-account",
+        "collapsed": True,
+        "description": (
+            "Senkt auf die Absenktemperatur des aktiven Profils ab, solange alle gewählten Personen weg sind. Unterwegs zählt erst nach "
+            "der Wartezeit als weg (kurze Wege wie Einkaufen ändern nichts), an einem gewählten Ort wie Arbeit oder Schule sofort. "
+            "Wer einen dieser Orte verlässt, ist auf dem Heimweg: Dann gilt sofort wieder der Heizplan – bis zur Höchstdauer des "
+            "Heimwegs. Ohne Standort (z. B. Handy aus) bleibt der letzte bekannte Stand der Person. Fenster, Boost, Sperren und die "
+            "Profile Aus und Sommer haben Vorrang; Zeitprogramme und Profile werden nie verändert."),
+        "input": {
+            "standort_aktiv": {"name": "Heizen nach Standort verwenden", "default": False, "selector": {"boolean": {}}},
+            "standort_personen": {"name": "Personen dieses Raums", "description": "Abgesenkt wird nur, wenn alle gewählten Personen weg sind.",
+                                  "default": [], "visible": {"field": "standort_aktiv", "value": True},
+                                  "selector": {"entity": {"multiple": True, "filter": [{"domain": ["person"]}]}}},
+            "standort_zonen": {"name": "Arbeit, Schule und ähnliche Orte (Zonen)", "description": (
+                "Dort angekommen: sofort absenken. Von dort losgefahren: Heimweg, sofort wieder nach Plan heizen."),
+                "default": [], "visible": {"field": "standort_aktiv", "value": True},
+                "selector": {"entity": {"multiple": True, "filter": [{"domain": ["zone"]}]}}},
+            "standort_wartezeit": {"name": "Unterwegs: absenken nach", "default": 30, "visible": {"field": "standort_aktiv", "value": True},
+                                   "selector": sel_number(0, 240, 5, "min")},
+            "standort_heimweg": {"name": "Heimweg: höchstens", "description": "Ist bis dahin niemand zuhause, wird wieder abgesenkt.",
+                                 "default": 120, "visible": {"field": "standort_aktiv", "value": True},
+                                 "selector": sel_number(15, 480, 15, "min")},
+            "standort_merker": {"name": "Helfer: Standort-Merker (input_text)", "description": "Wird ausschließlich von dieser Automation geschrieben.",
+                                "default": [], "visible": {"field": "standort_aktiv", "value": True}, "selector": sel_entity("input_text")},
+            "standort_anwesend": {"name": "Helfer: jemand zuhause oder auf dem Heimweg (input_boolean, optional)", "description": (
+                "Wird von dieser Automation geschrieben (an = es wird nach Plan geheizt). Kann z. B. die Klimaanlage des Raums steuern."),
+                "default": [], "visible": {"field": "standort_aktiv", "value": True}, "selector": sel_entity("input_boolean")},
         },
     }
     inp["pv"] = {
@@ -370,7 +402,8 @@ def variablen():
                  "fenster_modus", "fensterkontakte", "fensterstatus", "fenster_timer", "fenster_frist", "fenster_ausnahmen", "fensterstatus_klima",
                  "fenster_reaktion", "fenster_verzoegerung", "fenster_nachlauf",
                  "boost_aktiv", "boost_wert", "boost_timer", "pv_aktiv", "pv_flags", "pv_freigabe", "ausgabe_modus",
-                 "sommer_heizen"]:
+                 "sommer_heizen", "standort_aktiv", "standort_personen", "standort_zonen", "standort_wartezeit", "standort_heimweg",
+                 "standort_merker", "standort_anwesend"]:
         v[name] = Inp(name)
     v["bt"] = Inp("better_thermostat")
     v["aussen"] = Inp("aussentemperatur")
@@ -402,6 +435,9 @@ def variablen():
     v["pv_ok"] = "{{ pv_aktiv and pv_flags | count > 0 and pv_freigabe is string and pv_freigabe != '' }}"
     v["vorheizen_ok"] = ("{{ (vorheizen_aktiv or mindest_aktiv or zieltermin_aktiv) and vorheizen_merker is string and vorheizen_merker != '' "
                          "and vorheizen_faktor is string and vorheizen_faktor != '' }}")
+    v["standort_ok"] = ("{{ standort_aktiv and standort_personen is not string and standort_personen | count > 0 "
+                        "and standort_merker is string and standort_merker != '' }}")
+    v["hat_anwesend"] = "{{ standort_anwesend is string and standort_anwesend != '' }}"
     v["meldung_fenster"] = "{{ 'heizung_fensterausfall_' ~ raum_schluessel }}"
     return v
 
@@ -413,13 +449,19 @@ def trigger():
         {"alias": "Nach dem Neuladen der Automationen Fensterstatus abgleichen", "trigger": "event", "event_type": "automation_reloaded", "id": "reload"},
         {"alias": "Heizprofil des Raums geändert", "trigger": "state", "entity_id": Inp("heizprofil"), "to": None, "id": "profil"},
         {"alias": "Globaler Schalter „Heizung Aus“ geändert", "trigger": "state", "entity_id": Inp("haus_heizung_aus"), "to": None, "id": "neuberechnen"},
-        {"alias": "Außentemperatur geändert", "trigger": "state", "entity_id": Inp("aussentemperatur"), "to": None, "id": "neuberechnen"},
+        # Außentemperatur nur für die Außensperre: nur beim Überschreiten der Grenze rechnen, nicht bei jeder Änderung (Auslöser-Prüfung 26.11.2026)
+        {"alias": "Außentemperatur steigt über die Sperrgrenze", "trigger": "numeric_state", "entity_id": Inp("aussentemperatur"),
+         "above": Inp("aussensperre_grenze"), "id": "neuberechnen", "enabled": Inp("aussensperre_aktiv")},
+        {"alias": "Außentemperatur fällt unter die Sperrgrenze", "trigger": "numeric_state", "entity_id": Inp("aussentemperatur"),
+         "below": Inp("aussensperre_grenze"), "id": "neuberechnen", "enabled": Inp("aussensperre_aktiv")},
+        {"alias": "Außentemperatur nicht mehr verfügbar", "trigger": "state", "entity_id": Inp("aussentemperatur"),
+         "to": ["unavailable", "unknown"], "id": "neuberechnen", "enabled": Inp("aussensperre_aktiv")},
         {"alias": "Raumtemperaturfühler geändert", "trigger": "state", "entity_id": Inp("raumfuehler"), "to": None, "id": "raumtemperatur"},
-        {"alias": "Raumtemperatur des Better Thermostat geändert", "trigger": "state", "entity_id": Inp("better_thermostat"),
+        {"alias": "Raumtemperatur des Thermostats geändert", "trigger": "state", "entity_id": Inp("better_thermostat"),
          "attribute": "current_temperature", "id": "raumtemperatur"},
-        {"alias": "Heizaktivität des Better Thermostat geändert (für die Karte)", "trigger": "state", "entity_id": Inp("better_thermostat"),
+        {"alias": "Heizaktivität des Thermostats geändert (für die Karte)", "trigger": "state", "entity_id": Inp("better_thermostat"),
          "attribute": "hvac_action", "id": "anzeige"},
-        {"alias": "Better Thermostat verfügbar oder Heizmodus geändert", "trigger": "state", "entity_id": Inp("better_thermostat"),
+        {"alias": "Thermostat verfügbar oder Heizmodus geändert", "trigger": "state", "entity_id": Inp("better_thermostat"),
          "to": ["heat", "off"], "id": "bt_bereit"},
     ]
     for key, name, icon, soll, absenk, n, std in PROFILE:
@@ -458,6 +500,10 @@ def trigger():
          "for": {"seconds": Inp("fenster_nachlauf")}, "id": "fenster_status"},
         {"alias": "Fenster seit 3 Minuten nach der Pausenzeit offen: Reaktion des Better Thermostat prüfen", "trigger": "state",
          "entity_id": Inp("fensterstatus"), "to": "on", "for": {"minutes": 3}, "id": "fenster_bt_pruefung"},
+        {"alias": "Standort einer Person des Raums geändert", "trigger": "state", "entity_id": Inp("standort_personen"), "to": None,
+         "id": "standort", "enabled": Inp("standort_aktiv")},
+        {"alias": "Standort: Wartezeit unterwegs oder Heimweg abgelaufen (Frist steht im Merker)", "trigger": "template",
+         "value_template": STANDORT_FRIST, "id": "standort", "enabled": Inp("standort_aktiv")},
         {"alias": "PV-Verantwortung geändert", "trigger": "state", "entity_id": Inp("pv_flags"), "to": None, "id": "pv", "enabled": Inp("pv_aktiv")},
         {"alias": "PV-Sicherheitsfreigabe geändert", "trigger": "state", "entity_id": Inp("pv_freigabe"), "to": None, "id": "pv", "enabled": Inp("pv_aktiv")},
         {"alias": "PV-Sicherheitsfreigabe abgelaufen", "trigger": "event", "event_type": "timer.finished",
@@ -564,7 +610,7 @@ MERKER = r"""{%- set s = states(vorheizen_merker) if vorheizen_ok else '' -%}
 {{ {'T': d.T, 'soll': d.soll, 't0': d.t0, 'b': d.b, 'e': d.e, 'st': d.st, 'a': d.a} }}"""
 
 VORHEIZEN = r"""{%- set r = namespace(an=false, start=false, L=0, roh=0, rate=0, grund='', ziel=0, Tz='', T='', soll=0, art='') -%}
-{%- if vorheizen_ok and p_cfg is not none -%}
+{%- if vorheizen_ok and p_cfg is not none and not standort.weg -%}
 {%- set hp = state_attr(bt, 'heating_power') | float(0) -%}
 {%- set r.rate = (hp * 60) if 0.002 <= hp <= 0.2 else vorheizen_rate | float -%}
 {%- if waermeerzeuger_reduziert -%}{%- set r.rate = r.rate * (waermeerzeuger_faktor | float) / 100 -%}{%- endif -%}
@@ -591,15 +637,68 @@ VORHEIZEN = r"""{%- set r = namespace(an=false, start=false, L=0, roh=0, rate=0,
 {%- endif -%}
 {{ {'an': r.an, 'start': r.start, 'L': r.L | round(0), 'begrenzt': r.roh > (vorheizen_max | float), 'bedarf': r.roh | round(0), 'rate': r.rate | round(2), 'grund': r.grund, 'ziel': r.ziel, 'Tz': r.Tz, 'T': r.T, 'soll': r.soll, 'art': r.art} }}"""
 
+STANDORT_FRIST = ("{%- set e = tv_standort_merker if tv_standort_merker is string else '' -%}{%- set s = states(e) if e != '' else '' -%}"
+                  "{%- set f = (s.split(';')[0][2:] | int(0)) if s.startswith('f=') else 0 -%}{{ f > 0 and now().timestamp() >= f }}")
+
+# Je Person: H = zuhause, A = an einem gewählten Ort (Arbeit, Schule), W = Heimweg (hat einen gewählten Ort verlassen),
+# U = unterwegs. Merker: „f=<nächste Frist>;<person>=<Kategorie><seit, Unix-Sekunden>;…“ – überlebt Neustarts, ohne Standort gilt der letzte Stand.
+STANDORT = r"""{%- set jetzt = now().timestamp() | int -%}
+{%- set roh = states(standort_merker) if standort_ok else '' -%}
+{%- set teile = roh.split(';') if roh not in ['unknown', 'unavailable', ''] else [] -%}
+{%- set warte = (standort_wartezeit | int(30)) * 60 -%}
+{%- set heim = (standort_heimweg | int(120)) * 60 -%}
+{%- set r = namespace(heizen=false, frist=0, teile=[], info=[]) -%}
+{%- for p in (standort_personen if standort_ok else []) -%}
+{%- set k = p.split('.')[-1] -%}
+{%- set v = namespace(c='', s=jetzt, ort=false) -%}
+{%- for teil in teile if teil.startswith(k ~ '=') and teil | length > k | length + 2 -%}{%- set v.c = teil[k | length + 1] -%}{%- set v.s = teil[k | length + 2:] | int(jetzt) -%}{%- endfor -%}
+{%- set st = states(p) -%}
+{%- for z in standort_zonen if st == state_attr(z, 'friendly_name') or st == z.split('.')[-1] -%}{%- set v.ort = true -%}{%- endfor -%}
+{%- if st == 'home' -%}{%- set c = 'H' -%}
+{%- elif st in ['unknown', 'unavailable'] -%}{%- set c = v.c if v.c in ['H', 'A', 'W', 'U'] else 'U' -%}
+{%- elif v.ort -%}{%- set c = 'A' -%}
+{%- elif v.c in ['A', 'W'] -%}{%- set c = 'W' -%}
+{%- else -%}{%- set c = 'U' -%}{%- endif -%}
+{%- set seit = v.s if c == v.c else jetzt -%}
+{%- if c == 'W' and jetzt - seit >= heim -%}{%- set c = 'U' -%}{%- set seit = [seit, jetzt - warte] | min -%}{%- endif -%}
+{%- set heizt = c in ['H', 'W'] or (c == 'U' and jetzt - seit < warte) -%}
+{%- if heizt -%}{%- set r.heizen = true -%}{%- endif -%}
+{%- set f = (seit + heim) if c == 'W' else ((seit + warte) if c == 'U' and heizt else 0) -%}
+{%- if f > jetzt and (r.frist == 0 or f < r.frist) -%}{%- set r.frist = f -%}{%- endif -%}
+{%- set r.teile = r.teile + [k ~ '=' ~ c ~ seit] -%}
+{%- set r.info = r.info + [k ~ ':' ~ c] -%}
+{%- endfor -%}
+{{ {'weg': standort_ok and not r.heizen, 'anwesend': r.heizen, 'merker': ('f=' ~ r.frist ~ ';' ~ r.teile | join(';'))[:255], 'kurz': r.info | join(',')} }}"""
+
 ZIEL_TPL = r"""{%- if blockiert or haus_aus or profil == 'Aus' or (profil == 'Sommer' and not sommer_heizen) -%}{{ frostschutz | float }}
 {%- elif boost_laeuft -%}{{ states(boost_wert) | float }}
-{%- elif p_cfg is not none -%}{%- set regulaer = (p_cfg.soll | float) if plan.aktiv else (p_cfg.absenk | float) -%}{{ ([regulaer, vorheizen.ziel | float] | max) if vorheizen.an else regulaer }}
+{%- elif p_cfg is not none -%}{%- set regulaer = (p_cfg.soll | float) if plan.aktiv and not standort.weg else (p_cfg.absenk | float) -%}{{ ([regulaer, vorheizen.ziel | float] | max) if vorheizen.an else regulaer }}
 {%- else -%}{%- set cur = state_attr(bt, 'temperature') | float(0) -%}{{ cur if cur > frostschutz | float else ersatz_temperatur | float }}
 {%- endif -%}"""
 
+# Was das gewählte Thermostat wirklich kann: „Aus“ nur, wenn es diese Betriebsart gibt (sonst Frostschutz-Temperatur), Heizen als heat, auto
+# oder heat_cool, Temperatur im erlaubten Bereich und in der Schrittweite des Geräts – sonst würde Home Assistant den Befehl ablehnen oder
+# die Automation denselben Wert bei jedem Lauf erneut senden. Beim Better Thermostat (heat/off, ab 5 °C, 0,5er-Schritte) ändert sich nichts.
+GERAET = r"""{%- set modi = state_attr(bt, 'hvac_modes') or ['heat', 'off'] -%}
+{%- set pause = hvac_ziel == 'off' -%}
+{%- if pause and 'off' in modi -%}{%- set modus = 'off' -%}
+{%- else -%}{%- set modus = (['heat', 'auto', 'heat_cool'] | select('in', modi) | list + ['heat']) | first -%}{%- endif -%}
+{%- set wunsch = (frostschutz | float) if pause and modus != 'off' else (ziel | float) -%}
+{%- set w = [[wunsch, state_attr(bt, 'min_temp') | float(wunsch)] | max, state_attr(bt, 'max_temp') | float(wunsch)] | min -%}
+{%- set schritt = state_attr(bt, 'target_temp_step') | float(0) -%}
+{{ {'modus': modus, 'ziel': ((((w / schritt + 0.5) | int) * schritt) if schritt > 0 else w) | round(2)} }}"""
+
+BT_PAUSIERT = ("{{ is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and hat_status "
+               "and '|h=off|' in states(status_text)) }}")
+
+# Ausgeschaltete Thermostate melden oft keine Solltemperatur oder ihre Mindesttemperatur: dann nicht erneut senden
+GEAENDERT = ("{%- set t = state_attr(bt, 'temperature') -%}{%- set anders = is_number(t) and (t | float - geraet.ziel | float) | abs > 0.04 -%}"
+             "{{ states(bt) != geraet.modus or (anders and not (geraet.modus == 'off' and t | float <= state_attr(bt, 'min_temp') | float(-99))) "
+             "or (geraet.modus != 'off' and not is_number(t)) }}")
+
 GRUND = r"""{%- if blockiert -%}Außensperre{%- elif haus_aus -%}Heizung Aus (Haus){%- elif profil == 'Aus' -%}Aus
 {%- elif profil == 'Sommer' and not sommer_heizen -%}Sommer{%- elif boost_laeuft -%}Boost
-{%- elif p_cfg is not none -%}{{ 'Heizphase' if plan.aktiv else ('Vorheizen' if vorheizen.an else 'Absenkung') }}{%- else -%}Profil ungültig{%- endif -%}
+{%- elif p_cfg is not none -%}{{ ('Abwesend' if standort.weg else 'Heizphase') if plan.aktiv else ('Vorheizen' if vorheizen.an else 'Absenkung') }}{%- else -%}Profil ungültig{%- endif -%}
 {{- ' · Fensterpause' if fenster_pause else '' -}}{{- ' · PV-Pause' if pv_pause else '' -}}"""
 
 STATUS = r"""{%- set f = 'ohne' if not hat_fensterstatus else ('ausfall' if fenster_defekt > 0 else ('offen' if is_state(fensterstatus, 'on') else ('zu' if is_state(fensterstatus, 'off') else 'unbekannt'))) -%}
@@ -609,6 +708,7 @@ STATUS = r"""{%- set f = 'ohne' if not hat_fensterstatus else ('ausfall' if fens
 {{ ('v=1|bt=' ~ bt ~ '|t=' ~ (raum_temp if raum_temp is not none else '') ~ '|a=' ~ (state_attr(bt, 'hvac_action') or '')
 ~ '|p=' ~ profil ~ '|z=' ~ (ziel | float) ~ '|h=' ~ hvac_ziel ~ '|g=' ~ grund ~ '|f=' ~ f ~ '|n=' ~ fenster_defekt
 ~ '|nx=' ~ nx ~ '|vh=' ~ (((vorheizen.ziel | float) ~ '@' ~ as_datetime(vorheizen.Tz).strftime('%H:%M')) if vorheizen.an and vorheizen.Tz != '' else '')
+~ '|o=' ~ ((('weg' if standort.weg else 'da') if standort_ok else ''))
 ~ '|m=' ~ ('test' if not produktiv else ''))[:255] }}"""
 
 
@@ -670,12 +770,14 @@ def aktionen():
         "plan": PLAN,
         "merker": MERKER,
     }})
+    a.append({"alias": "Standort der Personen auswerten (Heizen nach Standort)", "variables": {"standort": STANDORT}})
     a.append({"alias": "Vorlaufzeit für das vorausschauende Vorheizen bestimmen (nur gewählte Heizphasen)", "variables": {"vorheizen": VORHEIZEN}})
+    a.append({"alias": "Ist das Thermostat gerade pausiert? (ohne Betriebsart „Aus“: laut letztem Status)", "variables": {"bt_pausiert": BT_PAUSIERT}})
     a.append({"alias": "Fensterpause und PV-Pause bestimmen", "variables": {
         "fenster_pause": ("{%- if fenster_reaktion == 'blueprint' and hat_fensterstatus -%}"
                           "{%- set alter = (now() - states[fensterstatus].last_changed).total_seconds() if states[fensterstatus] is not none else 0 -%}"
-                          "{{ (is_state(fensterstatus, 'on') and (alter >= fenster_verzoegerung | float or trigger.id in ['neustart', 'reload'] or is_state(bt, 'off'))) or "
-                          "(is_state(fensterstatus, 'off') and alter < fenster_nachlauf | float and is_state(bt, 'off') "
+                          "{{ (is_state(fensterstatus, 'on') and (alter >= fenster_verzoegerung | float or trigger.id in ['neustart', 'reload'] or bt_pausiert)) or "
+                          "(is_state(fensterstatus, 'off') and alter < fenster_nachlauf | float and bt_pausiert "
                           "and (not hat_status or 'Fensterpause' in states(status_text))) }}"
                           "{%- else -%}{{ false }}{%- endif -%}"),
         "pv_pause": "{{ pv_ok and pv_flags | select('is_state', 'on') | list | count > 0 and is_state(pv_freigabe, 'active') }}",
@@ -685,6 +787,7 @@ def aktionen():
         "hvac_ziel": "{{ 'off' if pv_pause or fenster_pause else 'heat' }}",
         "grund": GRUND,
     }})
+    a.append({"alias": "Vorgabe an das Thermostat anpassen (Betriebsarten, Temperaturbereich, Schrittweite)", "variables": {"geraet": GERAET}})
     a.append({"alias": "Statustext für die Dashboard-Karte bilden", "variables": {"status_neu": STATUS}})
     # --- Vorheizmerker pflegen
     a.append({"alias": "Vorausschauendes Vorheizen protokollieren und lernen", "if": [c("Vorheizfunktion vollständig eingerichtet", "{{ vorheizen_ok }}")],
@@ -750,13 +853,26 @@ def aktionen():
         "Statushelfer vorhanden und Inhalt geändert", "{{ hat_status and states(status_text) != status_neu }}")],
         "then": [{"alias": "Status schreiben", "action": "input_text.set_value", "target": {"entity_id": "{{ status_text }}"},
                   "data": {"value": "{{ status_neu }}"}}]})
-    a.append({"alias": "Ohne verfügbares Better Thermostat nichts senden (BT-Rückkehr rechnet neu)", "condition": "template",
+    a.append({"alias": "Standort-Merker nachführen (Kategorie und Zeitpunkt je Person, nächste Frist)", "if": [c(
+        "Heizen nach Standort eingerichtet und Merker geändert", "{{ standort_ok and states(standort_merker) != standort.merker }}")],
+        "then": [{"alias": "Merker schreiben", "action": "input_text.set_value", "target": {"entity_id": "{{ standort_merker }}"},
+                  "data": {"value": "{{ standort.merker }}"}}]})
+    a.append({"alias": "Anwesenheit des Raums nachführen (jemand zuhause oder auf dem Heimweg)", "if": [c(
+        "Helfer vorhanden und Stand weicht ab", "{{ standort_ok and hat_anwesend and is_state(standort_anwesend, 'on') != standort.anwesend }}")],
+        "then": [{"alias": "Anwesenheit setzen", "action": "{{ 'input_boolean.turn_on' if standort.anwesend else 'input_boolean.turn_off' }}",
+                  "target": {"entity_id": "{{ standort_anwesend }}"}}]})
+    a.append({"alias": "Ohne verfügbares Thermostat nichts senden (Rückkehr rechnet neu)", "condition": "template",
               "value_template": "{{ states(bt) not in ['unknown', 'unavailable'] }}"})
-    a.append({"alias": "Im Testbetrieb nichts an das Better Thermostat senden", "condition": "template", "value_template": "{{ produktiv }}"})
+    a.append({"alias": "Im Testbetrieb nichts an das Thermostat senden", "condition": "template", "value_template": "{{ produktiv }}"})
     a.append({"alias": "Nur geänderten Sollwert oder notwendigen Heizmodus senden", "condition": "template",
-              "value_template": "{{ states(bt) != hvac_ziel or state_attr(bt, 'temperature') | float(-999) != ziel | float }}"})
-    a.append({"alias": "Sollwert und Heizmodus ausschließlich an das Better Thermostat übergeben", "action": "climate.set_temperature",
-              "target": {"entity_id": "{{ bt }}"}, "data": {"temperature": "{{ ziel | float }}", "hvac_mode": "{{ hvac_ziel }}"}})
+              "value_template": GEAENDERT})
+    a.append({"alias": "Sollwert und Heizmodus ausschließlich an das Thermostat übergeben", "action": "climate.set_temperature",
+              "target": {"entity_id": "{{ bt }}"}, "data": {"temperature": "{{ geraet.ziel | float }}", "hvac_mode": "{{ geraet.modus }}"}})
+    # Manche Thermostate übernehmen aus climate.set_temperature nur die Temperatur (nicht die Betriebsart)
+    a.append({"alias": "Bis zu 10 s auf die Betriebsart warten", "wait_template": "{{ is_state(bt, geraet.modus) }}", "timeout": {"seconds": 10}})
+    a.append({"alias": "Betriebsart getrennt setzen, falls das Thermostat sie nicht mit der Temperatur übernommen hat", "if": [c(
+        "Betriebsart weicht noch ab", "{{ states(bt) not in [geraet.modus, 'unknown', 'unavailable'] }}")], "then": [
+        {"alias": "Betriebsart setzen", "action": "climate.set_hvac_mode", "target": {"entity_id": "{{ bt }}"}, "data": {"hvac_mode": "{{ geraet.modus }}"}}]})
     return a
 
 
@@ -764,15 +880,15 @@ def blueprint():
     return {
         "blueprint": {
             "name": "Universelle Raumheizungssteuerung",
-            "description": "Paketversion 1.6.0 · " + (
-                "Heizungssteuerung für einen Raum mit Better Thermostat: Heizprofile Komfort, Übergang, Urlaub, Sommer und Aus mit eigenen "
+            "description": "Paketversion 1.11.0 · " + (
+                "Heizungssteuerung für einen Raum mit Better Thermostat (empfohlen) oder einem anderen Thermostat: Heizprofile Komfort, Übergang, Urlaub, Sommer und Aus mit eigenen "
                 "Soll- und Absenktemperaturen und drei Tagesprogrammen je Profil (Montag bis Freitag, Samstag, Sonntag) mit je bis zu drei Heizphasen. Standardverhalten: Die "
-                "Solltemperatur wird genau zum Beginn einer Heizphase gesendet, die Absenktemperatur zur Absenkzeit; Better Thermostat "
+                "Solltemperatur wird genau zum Beginn einer Heizphase gesendet, die Absenktemperatur zur Absenkzeit; das Thermostat "
                 "regelt die Heizkörper. Optional: vorausschauendes Vorheizen je Heizphase auf eine eigene Mindesttemperatur, Fensterüberwachung mit 10-Minuten-Fail-safe, Boost, Zusammenarbeit mit "
-                "PV-Überschussheizen und Klimaautomatik.\n\nPro Raum wird eine eigene Automation aus dieser Blueprint erstellt. Die benötigten "
+                "PV-Überschussheizen und Klimaautomatik, Heizen nach Standort (absenken, solange alle Personen des Raums weg sind).\n\nPro Raum wird eine eigene Automation aus dieser Blueprint erstellt. Die benötigten "
                 "Helfer und die Dashboard-Karte legt der Einrichtungsassistent an (siehe Dokumentation).\n\n"
-                "Vorrang (von oben nach unten): Better Thermostat nicht verfügbar → Fenster (Pause) → PV-Heizkörperpause → Außensperre → "
-                "Heizung Aus / Profil Aus / Sommer → Boost → Heizphase bzw. Vorheizen → Absenkung."),
+                "Vorrang (von oben nach unten): Thermostat nicht verfügbar → Fenster (Pause) → PV-Heizkörperpause → Außensperre → "
+                "Heizung Aus / Profil Aus / Sommer → Boost → alle Personen weg (Standort) → Heizphase bzw. Vorheizen → Absenkung."),
             "domain": "automation",
             "author": "HA-Heizung-Universal",
             "homeassistant": {"min_version": "2026.11.0"},
@@ -782,6 +898,7 @@ def blueprint():
         "max": 25,
         "max_exceeded": "warning",
         "trace": {"stored_traces": 20},
+        "trigger_variables": {"tv_standort_merker": Inp("standort_merker")},
         "variables": variablen(),
         "triggers": trigger(),
         "conditions": [],

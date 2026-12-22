@@ -46,7 +46,7 @@ else:  # als Kommandozeilenwerkzeug im Projektordner
     from yamlgen import dump  # noqa: E402
     PROJEKT = HIER.parent
     BP_ORDNER = PROJEKT / "blueprints" / "automation" / "ha_heizung_universal"
-PAKETVERSION = "1.6.0"
+PAKETVERSION = "1.11.0"
 PROFILNAMEN = {"komfort": "Komfort", "uebergang": "Übergang", "urlaub": "Urlaub", "sommer": "Sommer"}
 TAGESPROGRAMME = [("wt", "Montag bis Freitag", ["mo", "di", "mi", "do", "fr"]), ("sa", "Samstag", ["sa"]), ("so", "Sonntag", ["so"])]
 STANDARD_PHASEN = {
@@ -909,6 +909,20 @@ def karte_entfernen(cfg, merkmal):
 
 
 # ====================================================================== Ausführung
+def bp_version(text):
+    """Paketversion aus der Beschreibung eines Blueprints. Jeder Baustein trägt die Version, in der er zuletzt geändert wurde."""
+    m = re.search(r"Paketversion ([0-9]+(?:\.[0-9]+)+)", text or "")
+    return m.group(1) if m else ""
+
+
+def bp_aktuell(vorhanden, pfad):
+    """Ist der installierte Blueprint (aus blueprint/list) schon auf dem Stand des Pakets? Verglichen wird mit der Version dieses Bausteins,
+    nicht mit der des ganzen Pakets: Ein unnötiges Speichern lädt alle Automationen neu, und Home Assistant kann die Datei dabei halb
+    geschrieben lesen."""
+    beschreibung = ((vorhanden.get(pfad) or {}).get("metadata") or {}).get("description") or ""
+    return bool(beschreibung) and bp_version(beschreibung) == bp_version((BP_ORDNER / Path(pfad).name).read_text(encoding="utf-8"))
+
+
 class Ausfuehrung:
     def __init__(self, ha, ordner, trocken):
         self.ha, self.ordner, self.trocken = ha, ordner, trocken
@@ -930,9 +944,8 @@ class Ausfuehrung:
             pfad = BP.get(rolle, rolle)  # Rolle oder Blueprint-Pfad
             text = (BP_ORDNER / Path(pfad).name).read_text(encoding="utf-8")
             if pfad in vorhanden and not self.trocken:
-                beschreibung = ((vorhanden[pfad] or {}).get("metadata") or {}).get("description") or ""
-                if f"Paketversion {PAKETVERSION} " in beschreibung:
-                    self.notiere(f"Blueprint {pfad} ist bereits in Version {PAKETVERSION} installiert")
+                if bp_aktuell(vorhanden, pfad):
+                    self.notiere(f"Blueprint {pfad} ist bereits in Version {bp_version(text)} installiert")
                     continue
                 self.ha.befehl("blueprint/save", domain="automation", path=pfad, yaml=text, allow_override=True)
             elif not self.trocken:
@@ -1363,8 +1376,7 @@ def strom_setzen(ha, automation_ids, a):
     vorhanden = ha.befehl("blueprint/list", domain="automation") or {}
     for rolle in ["klima"] + (["pv"] if a.get("pv") else []):
         pfad = BP[rolle]
-        beschreibung = ((vorhanden.get(pfad) or {}).get("metadata") or {}).get("description") or ""
-        if f"Paketversion {PAKETVERSION} " not in beschreibung:
+        if not bp_aktuell(vorhanden, pfad):
             text = (BP_ORDNER / Path(pfad).name).read_text(encoding="utf-8")
             if pfad in vorhanden:
                 ha.befehl("blueprint/save", domain="automation", path=pfad, yaml=text, allow_override=True)
@@ -1387,23 +1399,179 @@ def strom_setzen(ha, automation_ids, a):
     return geaendert
 
 
-def geraet_tauschen(ha, automation_ids, alt, neu):
-    """Ersetzt eine Entität in allen Automationen dieses Raums (Blueprint-Eingaben). Rückgabe: Aliasse der geänderten Automationen."""
-    geaendert = []
-    for aid in automation_ids:
-        cfg = ha.rest("GET", f"/api/config/automation/config/{aid}")
-        inp = (cfg.get("use_blueprint") or {}).get("input") or {}
-        neu_inp = {k: _ersetzen(v, alt, neu) for k, v in inp.items()}
-        if neu_inp != inp:
-            cfg["use_blueprint"]["input"] = neu_inp
-            ha.rest("POST", f"/api/config/automation/config/{aid}", cfg)
-            geaendert.append(cfg.get("alias"))
-    return geaendert
+STANDORT_SCHLUESSEL = ("standort_aktiv", "standort_personen", "standort_zonen", "standort_wartezeit", "standort_heimweg",
+                       "standort_merker", "standort_anwesend")
 
 
-def a_tauschen(a, alt, neu):
+def standort_helfer(a):
+    """Die zwei Helfer von „Heizen nach Standort“: Merker (nur die Heizungsautomation schreibt) und „jemand zuhause oder auf dem Heimweg“."""
+    out = []
+    for domain, rolle, daten in (("input_text", "Standort", {"min": 0, "max": 255, "mode": "text", "icon": "mdi:map-marker-account"}),
+                                 ("input_boolean", "Anwesend", {"icon": "mdi:home-account"})):
+        name = helfer_name(a, rolle)
+        out.append({"domain": domain, "rolle": rolle, "name": name, "entity_id": f"{domain}.{slug(name)}", "daten": dict(daten, name=name)})
+    return out
+
+
+def standort_setzen(ha, a, neu, rueckbau_alt):
+    """Heizen nach Standort einrichten, ändern (neu = {personen, zonen, wartezeit, heimweg, klima}) oder entfernen (neu = None).
+
+    Nur die Heizungsautomation des Raums bekommt die Standort-Eingaben; alle übrigen Eingaben, Zeiten, Profile und die Dashboard-Karten
+    bleiben unverändert. Bei einer Klimaanlage an einer Schaltsteckdose wird auf Wunsch deren Anwesenheit auf den Helfer „Anwesend“
+    gestellt (der vorige Eintrag wird gemerkt und beim Abschalten zurückgesetzt). Schlägt etwas fehl, wird der vorige Stand wiederhergestellt.
+    Rückgabe: {"geaendert": [Aliasse], "angelegt": [...], "geloescht": [...], "rueckbau": …, "klima_vorher": …}."""
+    key = a["key"]
+    r = json.loads(json.dumps(rueckbau_alt or {}))
+    r.setdefault("helfer", [])
+    eigene = {h["entity_id"]: h for h in r["helfer"]}
+    rh_id, kl_id = f"hz_{key}_raumheizung", f"hz_{key}_klima"
+    steckdose = bool(a.get("klima")) and a.get("klima_art", "ir") == "schalter"
+    vorhanden = ha.befehl("blueprint/list", domain="automation") or {}
+    pfad = BP["raumheizung"]
+    if not bp_aktuell(vorhanden, pfad):  # ältere Fassungen kennen die Standort-Felder nicht
+        text = (BP_ORDNER / Path(pfad).name).read_text(encoding="utf-8")
+        ha.befehl("blueprint/save", domain="automation", path=pfad, yaml=text, **({"allow_override": True} if pfad in vorhanden else {}))
+    helfer = standort_helfer(a)
+    zustaende = {z["entity_id"] for z in (ha.befehl("get_states") or [])}
+    if neu:
+        fremd = [h["entity_id"] for h in helfer if h["entity_id"] in zustaende and h["entity_id"] not in eigene]
+        if fremd:
+            raise HAFehler("Diese Helfer existieren bereits (nicht von diesem Raum): " + ", ".join(fremd))
+    originale, angelegt, geaendert, geloescht = {}, [], [], []
+    klima_vorher = a.get("standort_klima_vorher")
+    try:
+        if neu:
+            for h in helfer:
+                if h["entity_id"] in eigene:
+                    continue
+                erg = ha.befehl(f"{h['domain']}/create", **h["daten"])
+                eid = f"{h['domain']}.{erg['id']}"
+                eintrag = {"domain": h["domain"], "id": erg["id"], "entity_id": eid}
+                angelegt.append(eintrag)
+                if eid != h["entity_id"]:
+                    raise HAFehler(f"Helfer wurde als {eid} statt {h['entity_id']} angelegt – nichts geändert.")
+        merker, anwesend = helfer[0]["entity_id"], helfer[1]["entity_id"]
+        cfg = ha.rest("GET", f"/api/config/automation/config/{rh_id}")
+        originale[rh_id] = json.loads(json.dumps(cfg))
+        inp = {k: v for k, v in cfg["use_blueprint"]["input"].items() if k not in STANDORT_SCHLUESSEL}
+        if neu:
+            inp.update(standort_aktiv=True, standort_personen=list(neu["personen"]), standort_zonen=list(neu.get("zonen") or []),
+                       standort_wartezeit=int(neu.get("wartezeit", 30)), standort_heimweg=int(neu.get("heimweg", 120)),
+                       standort_merker=merker, standort_anwesend=anwesend)
+        if inp != cfg["use_blueprint"]["input"]:
+            cfg["use_blueprint"]["input"] = inp
+            ha.rest("POST", f"/api/config/automation/config/{rh_id}", cfg)
+            geaendert.append(cfg.get("alias") or rh_id)
+        if steckdose:
+            kcfg = ha.rest("GET", f"/api/config/automation/config/{kl_id}")
+            kinp = dict(kcfg["use_blueprint"]["input"])
+            jetzt = kinp.get("anwesenheit")
+            if neu and neu.get("klima"):
+                if jetzt != anwesend:
+                    klima_vorher = jetzt or ""
+                    kinp["anwesenheit"] = anwesend
+            elif jetzt == anwesend:  # Klimaanlage soll nicht (mehr) dem Standort folgen: vorigen Eintrag zurück
+                if klima_vorher:
+                    kinp["anwesenheit"] = klima_vorher
+                else:
+                    kinp.pop("anwesenheit", None)
+                klima_vorher = None
+            if kinp != kcfg["use_blueprint"]["input"]:
+                originale[kl_id] = json.loads(json.dumps(kcfg))
+                kcfg["use_blueprint"]["input"] = kinp
+                ha.rest("POST", f"/api/config/automation/config/{kl_id}", kcfg)
+                geaendert.append(kcfg.get("alias") or kl_id)
+    except Exception:
+        for aid, alt in originale.items():
+            try:
+                ha.rest("POST", f"/api/config/automation/config/{aid}", alt)
+            except HAFehler:
+                pass
+        for h in angelegt:
+            try:
+                ha.befehl(f"{h['domain']}/delete", **{f"{h['domain']}_id": h["id"]})
+            except HAFehler:
+                pass
+        raise
+    r["helfer"] += angelegt
+    if not neu:  # zuletzt: eigene Helfer der Funktion löschen (Automationen verwenden sie nicht mehr)
+        for h in helfer:
+            e = eigene.get(h["entity_id"])
+            if not e:
+                continue
+            try:
+                ha.befehl(f"{e['domain']}/delete", **{f"{e['domain']}_id": e["id"]})
+                geloescht.append(h["entity_id"])
+            except HAFehler:
+                continue
+            r["helfer"] = [y for y in r["helfer"] if y["entity_id"] != h["entity_id"]]
+    return {"geaendert": geaendert, "angelegt": [h["entity_id"] for h in angelegt], "geloescht": geloescht, "rueckbau": r, "klima_vorher": klima_vorher}
+
+
+# Diese Einträge dürfen beim Gerätetausch entfallen, wenn das neue Gerät keinen solchen Sensor hat (alle anderen sind erforderlich)
+ENTBEHRLICH = {"ventile", "pv_ventile", "klima_leistung"}
+
+
+def _paare_ersetzen(werte, paare, ventil_dazu=None):
+    """Ersetzt alle Entitäten nach paare {alt: neu oder None = Eintrag entfernen} auf einmal. ventil_dazu = (altes Heizkörperthermostat,
+    Ventilsensor des neuen): wird dort ergänzt, wo dieser Heizkörper für PV-Heizen eingetragen ist. → (neue Werte, nicht entfernbare Entitäten)"""
+    out, geblieben = {}, []
+    for k, v in werte.items():
+        if isinstance(v, str) and v in paare:
+            if paare[v]:
+                out[k] = paare[v]
+            elif k not in ENTBEHRLICH:
+                out[k] = v
+                geblieben.append(v)
+        elif isinstance(v, list) and any(isinstance(x, str) and x in paare for x in v):
+            neu = []
+            for x in v:
+                y = paare.get(x, x) if isinstance(x, str) else x
+                if y is None and k not in ENTBEHRLICH:
+                    y = x
+                    geblieben.append(x)
+                if y is not None and y not in neu:
+                    neu.append(y)
+            out[k] = neu
+        else:
+            out[k] = v
+    for hk, ventile in (("heizkoerper", "ventile"), ("pv_trvs", "pv_ventile")):
+        if ventil_dazu and ventil_dazu[0] in (werte.get(hk) or []) and ventil_dazu[1] not in (out.get(ventile) or []):
+            out[ventile] = [*(out.get(ventile) or []), ventil_dazu[1]]
+    return out, geblieben
+
+
+def geraet_tauschen(ha, automation_ids, paare, ventil_dazu=None):
+    """Ersetzt Entitäten in allen Automationen dieses Raums (Blueprint-Eingaben). paare = {alt: neu oder None}. Schlägt eine Automation fehl,
+    bekommen die schon geänderten ihren vorigen Stand zurück. Rückgabe: (Aliasse der geänderten Automationen, nicht entfernbare Entitäten)."""
+    geaendert, geblieben, originale = [], [], {}
+    try:
+        for aid in automation_ids:
+            cfg = ha.rest("GET", f"/api/config/automation/config/{aid}")
+            inp = (cfg.get("use_blueprint") or {}).get("input") or {}
+            neu_inp, bleibt = _paare_ersetzen(inp, paare, ventil_dazu)
+            geblieben += [x for x in bleibt if x not in geblieben]
+            if neu_inp != inp:
+                originale[aid] = json.loads(json.dumps(cfg))
+                cfg["use_blueprint"]["input"] = neu_inp
+                ha.rest("POST", f"/api/config/automation/config/{aid}", cfg)
+                geaendert.append(cfg.get("alias"))
+    except Exception:
+        for aid, alt in originale.items():
+            try:
+                ha.rest("POST", f"/api/config/automation/config/{aid}", alt)
+            except HAFehler:
+                pass
+        raise
+    return geaendert, geblieben
+
+
+def a_tauschen(a, paare, ventil_dazu=None):
     """Dieselbe Ersetzung in den gespeicherten Eingaben des Raums (für spätere Änderungen)."""
-    return {k: _ersetzen(v, alt, neu) for k, v in a.items()}
+    out = _paare_ersetzen(a, paare, ventil_dazu)[0]
+    for k in ENTBEHRLICH & set(a):
+        out.setdefault(k, "" if isinstance(a[k], str) else [])
+    return out
 
 
 # ====================================================================== Funktionen nachträglich ändern

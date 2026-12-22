@@ -9,6 +9,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +27,11 @@ class HAVerbindung:
         self.timeout = timeout
         self._sock = None
         self._id = 0
+        self._zuletzt = 0.0  # letzter Verkehr auf dem WebSocket (monotonic)
+
+    # Home Assistant prüft die WebSocket-Verbindung per Ping (alle 55 s) und trennt sie, wenn keine Antwort kommt. Während langer
+    # Phasen ohne WebSocket-Verkehr (z. B. viele REST-Abfragen der alten Steuerung) wird sonst niemand auf diese Pings antworten.
+    LEERLAUF_NEU_VERBINDEN = 30
 
     # ------------------------------------------------------------- WebSocket
     def verbinden(self):
@@ -84,6 +90,7 @@ class HAVerbindung:
         maske = os.urandom(4)
         kopf += maske
         self._sock.sendall(bytes(kopf) + bytes(b ^ maske[i % 4] for i, b in enumerate(daten)))
+        self._zuletzt = time.monotonic()
 
     def _lesen(self, n):
         puffer = b""
@@ -106,6 +113,7 @@ class HAVerbindung:
                 n = struct.unpack("!Q", self._lesen(8))[0]
             maske = self._lesen(4) if b2 & 0x80 else None
             teil = self._lesen(n)
+            self._zuletzt = time.monotonic()
             if maske:
                 teil = bytes(b ^ maske[i % 4] for i, b in enumerate(teil))
             if opcode == 0x9:  # ping -> pong
@@ -117,10 +125,23 @@ class HAVerbindung:
             if fin:
                 return json.loads(nutzlast.decode())
 
+    def _neu_verbinden(self):
+        self.schliessen()
+        self.verbinden()
+
     def befehl(self, typ, **daten):
+        # nach längerem Leerlauf frisch verbinden (HA kann die Verbindung inzwischen wegen unbeantworteter Pings getrennt haben)
+        if self._sock is None or time.monotonic() - self._zuletzt > self.LEERLAUF_NEU_VERBINDEN:
+            self._neu_verbinden()
         self._id += 1
         mid = self._id
-        self._senden({"id": mid, "type": typ, **daten})
+        try:
+            self._senden({"id": mid, "type": typ, **daten})
+        except OSError:  # Senden fehlgeschlagen → Befehl ist nicht angekommen: einmal neu verbinden und erneut senden
+            self._neu_verbinden()
+            self._id += 1
+            mid = self._id
+            self._senden({"id": mid, "type": typ, **daten})
         while True:
             msg = self._empfangen()
             if msg.get("id") == mid and msg.get("type") == "result":

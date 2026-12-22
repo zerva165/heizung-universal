@@ -2,7 +2,7 @@
 # Erzeugt mit tools/build_klima_steckdose.py
 blueprint:
   name: "Klimaautomatik Steckdose (Raum)"
-  description: "Paketversion 1.6.0 · Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Klimaanlagen, die über eine Schaltsteckdose ein- und ausgeschaltet werden. Betriebsarten Aus, Automatik Kühlen (Ein- und Ausschalt-Abstand um die Zieltemperatur) und Manuell Kühlen (Dauerbetrieb). Kühlen nur in freigegebenen Heizprofilen, Fensterpause, optional nur bei Anwesenheit (beim Verlassen aus)."
+  description: "Paketversion 1.9.0 · Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Klimaanlagen, die über eine Schaltsteckdose ein- und ausgeschaltet werden. Betriebsarten Aus, Automatik Kühlen (Ein- und Ausschalt-Abstand um die Zieltemperatur) und Manuell Kühlen (Dauerbetrieb). Kühlen nur in freigegebenen Heizprofilen, Fensterpause, optional nur bei Anwesenheit (beim Verlassen aus)."
   domain: "automation"
   author: "HA-Heizung-Universal"
   homeassistant:
@@ -35,7 +35,7 @@ blueprint:
               multiple: false
         raumfuehler:
           name: "Raumtemperatur"
-          description: "Externer Raumfühler oder das Better Thermostat des Raums."
+          description: "Externer Raumfühler oder das Thermostat des Raums."
           selector:
             entity:
               filter:
@@ -242,9 +242,15 @@ triggers:
     trigger: "homeassistant"
     event: "start"
     id: "ha_start"
-  - alias: "Raumtemperatur geändert"
+  - alias: "Raumtemperatur geändert (Raumfühler)"
     trigger: "state"
     entity_id: !input raumfuehler
+    to: null
+    id: "raumtemperatur"
+  - alias: "Raumtemperatur geändert (Thermostat)"
+    trigger: "state"
+    entity_id: !input raumfuehler
+    attribute: "current_temperature"
     id: "raumtemperatur"
   - alias: "Klima-Modus geändert"
     trigger: "state"

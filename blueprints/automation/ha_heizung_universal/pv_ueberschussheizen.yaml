@@ -3,7 +3,7 @@
 blueprint:
   name: "PV-Überschussheizen (Raum)"
   description: |-
-    Paketversion 1.6.0 · Optionale Ergänzung für Räume mit Klimaanlage: Bei PV-Überschuss und voller Batterie heizt die Klimaanlage (IR-Vollzustand) statt der Zentralheizung. Ablauf: Startbedingungen 5 min bestätigen → Heizkörper über die Raumheizungssteuerung schließen und Ventile prüfen → Klimaanlage heizen → Wärmeprüfung mit einer IR-Wiederholung → Temperaturpause → Ende bei Energiemangel, Kälte/Wärme, Fenster, Profil oder Fehler. Sicherheitsprinzip: Die Heizkörperpause gilt nur, solange diese Automation ihre befristete Freigabe alle 30 s erneuert. Fällt sie aus, übernimmt die Raumheizung automatisch, und die Klimaautomatik schaltet die Klimaanlage ab.
+    Paketversion 1.11.0 · Optionale Ergänzung für Räume mit Klimaanlage: Bei PV-Überschuss und voller Batterie heizt die Klimaanlage (IR-Vollzustand) statt der Zentralheizung. Ablauf: Startbedingungen 5 min bestätigen → Heizkörper über die Raumheizungssteuerung schließen und Ventile prüfen → Klimaanlage heizen → Wärmeprüfung mit einer IR-Wiederholung → Temperaturpause → Ende bei Energiemangel, Kälte/Wärme, Fenster, Profil oder Fehler. Sicherheitsprinzip: Die Heizkörperpause gilt nur, solange diese Automation ihre befristete Freigabe alle 30 s erneuert. Fällt sie aus, übernimmt die Raumheizung automatisch, und die Klimaautomatik schaltet die Klimaanlage ab.
 
     Voraussetzungen im selben Raum: „Universelle Raumheizungssteuerung“ (mit PV-Zusammenarbeit) und „Klimaautomatik“ (mit PV-Zusammenarbeit).
 
@@ -28,17 +28,17 @@ blueprint:
           selector:
             text: {}
         better_thermostat:
-          name: "Better Thermostat des Raums"
+          name: "Thermostat des Raums"
+          description: "Dasselbe wie in der Raumheizungssteuerung (Better Thermostat oder ein anderes Thermostat)."
           selector:
             entity:
               filter:
                 - domain:
                     - "climate"
-                  integration: "better_thermostat"
               multiple: false
         heizkoerper:
           name: "Heizkörperthermostate"
-          description: "Alle Heizkörperthermostate des Raums. Vor dem PV-Heizen müssen alle auf Frostschutz (≤ 5 °C) stehen."
+          description: "Alle Heizkörperthermostate des Raums. Vor dem PV-Heizen müssen alle ausgeschaltet sein oder auf Frostschutz stehen (≤ 5 °C; bei Geräten mit höherer Mindesttemperatur auf dieser)."
           selector:
             entity:
               multiple: true
@@ -731,89 +731,152 @@ variables:
   leistung_ok: "{{ klima_leistung is string and klima_leistung != '' }}"
   ir_cfg: "{%- set d = namespace(s='', g='', h='', ha='') -%}{%- for teil in (states(ir_konfiguration) if ir_konfiguration is string and ir_konfiguration != '' else '').split('|') -%}{%- set kv = teil.split('=', 1) -%}{%- if kv | count == 2 -%}{%- if kv[0] == 's' -%}{%- set d.s = kv[1] -%}{%- elif kv[0] == 'g' -%}{%- set d.g = kv[1] -%}{%- elif kv[0] == 'h' -%}{%- set d.h = kv[1] -%}{%- elif kv[0] == 'ha' -%}{%- set d.ha = kv[1] -%}{%- endif -%}{%- endif -%}{%- endfor -%}{{ {'s': d.s, 'g': d.g, 'h': d.h, 'ha': d.ha} }}"
   klima_sender: "{{ ir_cfg.s }}"
+  direkt: "{{ klima_sender is string and klima_sender.startswith('climate.') }}"
   ir_geraet: "{{ ir_cfg.g }}"
   befehl_heizen: "{{ ir_cfg.h | replace('{stufe}', (heizstufe | int) | string) }}"
   befehl_heizen_aus: "{{ ir_cfg.ha | replace('{stufe}', (heizstufe | int) | string) }}"
+  x: >-
+    {%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, alter_min=999999) -%}
+    {%- for t in heizkoerper -%}{%- if not ((states(t) in ['heat', 'off', 'auto', 'heat_cool'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= [5, [state_attr(t, 'min_temp') | float(5), 10] | min] | max) or (is_state(t, 'off') and (t == bt or not is_number(state_attr(t, 'temperature'))))) -%}{%- set ns.trv_zu = false -%}{%- endif -%}{%- endfor -%}
+    {%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.ventile_zu = false -%}{%- endif -%}{%- endfor -%}
+    {%- for e in [soc, netz, akku_leistung, pv_leistung, verbrauch] -%}
+    {%- set ts = (state_attr(e, zeitstempel_attribut) if zeitstempel_attribut | trim != '' else (states[e].last_reported if states[e] is not none else none)) -%}
+    {%- set alt = (as_timestamp(now()) - as_timestamp(ts, 0)) -%}
+    {%- set ns.alter_max = [ns.alter_max, alt] | max -%}{%- set ns.alter_min = [ns.alter_min, alt] | min -%}
+    {%- endfor -%}
+    {{ dict(preparing=is_state(f_vorbereitung, 'on'), radiator_deadline=states(t_heizkoerper),
+     radiators_closed=((is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and is_number(state_attr(bt, 'temperature')) and state_attr(bt, 'temperature') | float(99) <= [5, [state_attr(bt, 'min_temp') | float(5), 10] | min] | max)) and heizkoerper | count > 0 and ns.trv_zu and ns.ventile_zu),
+     soc=(states(soc) | float(none)), grid=(states(netz) | float(none)), battery=(states(akku_leistung) | float(none)),
+     pv=(states(pv_leistung) | float(none)), load=(states(verbrauch) | float(none)), outdoor=(states(aussen) | float(none)),
+     room=(states(raumfuehler) | float(none)), target=(pv_ziel | float), profile=states(heizprofil),
+     room_age=(as_timestamp(now()) - as_timestamp(states[raumfuehler].last_reported, 0) if states[raumfuehler] is not none else 999999),
+     outdoor_age=(as_timestamp(now()) - as_timestamp(states[aussen].last_reported, 0) if states[aussen] is not none else 999999),
+     energy_age=ns.alter_max, energy_min_age=ns.alter_min,
+     armed=is_state(f_heizfreigabe, 'on'), ir_ready=is_state(f_ir_geprueft, 'on'), owner=is_state(f_regelung, 'on'),
+     sent=is_state(f_heizbefehl, 'on'), pending=is_state(f_auftrag, 'on'), fault=is_state(f_fehler, 'on'), retried=is_state(f_wiederholt, 'on'),
+     main_on=(this.state == 'on' if this is defined and this.state is defined else true),
+     watch_on=is_state(klima_automation, 'on'), profile_on=is_state(raumheizung_automation, 'on'),
+     bt_ready=(states(bt) in ['heat', 'off', 'auto', 'heat_cool']), remote_ready=((states(klima_sender) not in ['unknown', 'unavailable'] if direkt else is_state(klima_sender, 'on')) and befehl_heizen != '' and befehl_heizen_aus != ''
+       and (not steckdose_ok or states(klima_steckdose) in ['on', 'off'])),
+     leistung_ok=(leistung_ok and is_number(states(klima_leistung))), laeuft=(leistung_ok and states(klima_leistung) | float(0) >= laeuft_ab_w | float),
+     leistung=(states(klima_leistung) if leistung_ok else ''),
+     windows_closed=(fensterkontakte | reject('is_state', 'off') | list | count == 0),
+     cooling_clear=(is_state(klima_modus, 'Aus') and is_state(klima_aktiv, 'off')),
+     start_w=(start_leistung | float), rise=(anstieg_min | float), baseline=(states(starttemperatur) | float(none)),
+     wiederanlaufsperre=states(t_sperre), sicherheitsfreigabe=states(t_freigabe), schaltpause=states(t_schaltpause),
+     waermepruefung=states(t_waermepruefung), ir_wiederholung=states(t_wiederholung),
+     event=(trigger.event.data.entity_id if trigger is defined and trigger.platform == 'event' else ''),
+     boot=(trigger is defined and trigger.id == 'boot'),
+     helpers_ok=([t_startfrist, t_mangelfrist, t_wiederholung, t_waermepruefung, t_sperre, t_freigabe, t_schaltpause, t_heizkoerper,
+       f_heizfreigabe, f_ir_geprueft, f_regelung, f_heizbefehl, f_auftrag, f_fehler, f_wiederholt, f_vorbereitung, starttemperatur, status_text]
+       | select('is_state', ['unknown', 'unavailable']) | list | count == 0)) }}
+  d: >-
+    {%- set ns = namespace(reason='', op='wait', ir_fault=false) -%}
+    {%- if x.boot -%}{%- set ns.reason = 'Neustart: normale Heizung wiederherstellen' -%}
+    {%- elif not x.armed -%}{%- set ns.reason = 'PV-Heizfreigabe ausgeschaltet' -%}
+    {%- elif not x.ir_ready -%}{%- set ns.reason = 'IR-Prueffreigabe fehlt' -%}
+    {%- elif x.fault -%}{%- set ns.reason = 'IR-Sendefehler: manuell pruefen und quittieren' -%}
+    {%- elif not x.main_on or not x.watch_on or not x.profile_on -%}{%- set ns.reason = 'Regelung oder Sicherheitsautomation deaktiviert' -%}
+    {%- elif not x.helpers_ok -%}{%- set ns.reason = 'PV-Helfer nicht verfuegbar' -%}
+    {%- elif x.profile not in pv_profile -%}{%- set ns.reason = 'Heizprofil erlaubt kein PV-Heizen' -%}
+    {%- elif not x.cooling_clear -%}{%- set ns.reason = 'Kuehlbetrieb oder manuelle Klimabedienung hat Vorrang' -%}
+    {%- elif not x.windows_closed -%}{%- set ns.reason = 'Fenster offen oder unbekannt' -%}
+    {%- elif not x.bt_ready or not x.remote_ready -%}{%- set ns.reason = 'Thermostat oder Klimaanlage/IR-Sender nicht verfuegbar' -%}
+    {%- elif x.soc is none or x.grid is none or x.battery is none or x.pv is none or x.load is none or x.outdoor is none or x.room is none or x.target is none -%}{%- set ns.reason = 'Pflichtmesswert ist nicht numerisch' -%}
+    {%- elif not (0 <= x.soc <= 100 and -100000 < x.grid < 100000 and -100000 < x.battery < 100000 and 0 <= x.pv < 100000 and 0 <= x.load < 100000 and -40 <= x.outdoor <= 60 and -10 <= x.room <= 50 and 5 < x.target <= 30) -%}{%- set ns.reason = 'Messwert unplausibel oder Raumziel ausserhalb des Bereichs' -%}
+    {%- elif x.baseline is none -%}{%- set ns.reason = 'Einstellwert nicht numerisch' -%}
+    {%- elif not (-60 <= x.energy_min_age and x.energy_age <= max_energie_alter | float) -%}{%- set ns.reason = 'Energiedaten fehlen oder sind zu alt' -%}
+    {%- elif not (-60 <= x.room_age <= (max_raum_alter | float) * 60) -%}{%- set ns.reason = 'Raumfuehler meldet zu lange nicht' -%}
+    {%- elif not (-60 <= x.outdoor_age <= (max_aussen_alter | float) * 60) -%}{%- set ns.reason = 'Aussentemperatur meldet zu lange nicht' -%}
+    {%- elif x.owner and x.soc < soc_halten | float -%}{%- set ns.reason = 'Akku unter ' ~ (soc_halten | int) ~ ' Prozent' -%}
+    {%- elif x.owner and x.outdoor >= aussen_ende | float -%}{%- set ns.reason = 'Aussentemperatur mindestens ' ~ aussen_ende ~ ' Grad' -%}
+    {%- elif x.owner and x.sicherheitsfreigabe != 'active' -%}{%- set ns.reason = 'Befristete Heizkoerperfreigabe abgelaufen' -%}
+    {%- endif -%}
+    {%- set safe = ns.reason == '' -%}
+    {%- set poor = safe and ((x.grid < -(netzbezug_max | float)) if x.owner else (x.grid < x.start_w or x.battery < -(akku_entladung_max | float) or x.pv <= 0)) -%}
+    {%- if ns.reason -%}{%- set ns.op = 'stop' if x.owner or x.sent or x.pending or x.preparing else 'blocked' -%}
+    {%- elif x.pending -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Unvollstaendiger IR-Auftrag: sichere Rueckgabe' -%}
+    {%- elif x.owner and poor and x.event == t_mangelfrist -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Netzbezug ueber ' ~ (netzbezug_max | int) ~ ' W seit ' ~ (mangel_minuten | int) ~ ' Minuten' -%}
+    {%- elif x.preparing and not x.owner -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Verwaiste Startvorbereitung' -%}
+    {%- elif x.preparing and x.radiator_deadline != 'active' -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Heizkoerper nach ' ~ (heizkoerper_minuten | int) ~ ' Minuten nicht sicher geschlossen' -%}
+    {%- elif x.owner and x.sent and not x.radiators_closed -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Heizkoerper nicht mehr geschlossen: Klima beenden' -%}
+    {%- elif x.preparing and x.room >= x.target -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Raumziel bereits waehrend Startvorbereitung erreicht' -%}
+    {%- elif x.preparing and x.radiators_closed -%}{%- set ns.op = 'start_heat' -%}{%- set ns.reason = 'Heizkoerper bei Frostschutz und Ventile geschlossen' -%}
+    {%- elif x.preparing -%}{%- set ns.op = 'wait_radiators' -%}{%- set ns.reason = 'Warte auf Heizkoerper: Frostschutz und Ventile 0 Prozent' -%}
+    {%- elif x.owner and x.sent and x.room >= x.target -%}{%- set ns.op = 'cycle_off' -%}{%- set ns.reason = 'PV-Ziel ' ~ x.target ~ ' Grad erreicht: Klima-Pause' -%}
+    {%- elif x.owner and x.sent and x.waermepruefung == 'idle' -%}
+    {%- if x.room >= x.baseline + x.rise - 0.00001 -%}{%- set ns.op = 'proof_reset' -%}{%- set ns.reason = 'Temperaturanstieg erkannt; naechstes Prueffenster' -%}
+    {%- elif x.room_age >= (pruef_minuten | int) * 60 -%}{%- set ns.op = 'proof_extend' -%}{%- set ns.reason = 'Raumfuehler hat im Prueffenster nicht gemeldet: Waermepruefung verlaengert' -%}
+    {%- else -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Kein ausreichender Temperaturanstieg in ' ~ (pruef_minuten | int) ~ ' Minuten' -%}{%- endif -%}
+    {%- elif x.owner and x.sent and x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft -%}{%- set ns.op = 'stop' -%}{%- set ns.ir_fault = true -%}{%- set ns.reason = 'Klimaanlage reagiert auch auf die IR-Wiederholung nicht (' ~ x.leistung ~ ' W)' -%}
+    {%- elif x.owner and x.sent and not x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung: Klimaanlage nimmt nur ' ~ x.leistung ~ ' W auf' -%}
+    {%- elif x.owner and x.sent and not x.retried and x.ir_wiederholung == 'idle' and not x.leistung_ok and x.room < x.baseline + x.rise - 0.00001 and x.room_age < (wiederholung_minuten | int) * 60 and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung wegen fehlendem Temperaturanstieg' -%}
+    {%- elif x.owner and x.sent -%}{%- set ns.op = 'active' -%}{%- set ns.reason = 'PV heizt angefordert' -%}
+    {%- elif x.wiederanlaufsperre != 'idle' -%}{%- set ns.reason = (sperre_minuten | int) ~ '-Minuten-Wiederanlaufsperre' -%}
+    {%- elif not x.owner and x.soc < soc_start | float -%}{%- set ns.reason = 'Akku unter ' ~ (soc_start | int) ~ ' Prozent' -%}
+    {%- elif not x.owner and x.outdoor >= aussen_start | float -%}{%- set ns.reason = 'Aussentemperatur nicht unter ' ~ aussen_start ~ ' Grad' -%}
+    {%- elif poor -%}{%- set ns.reason = 'Nicht genug Netzeinspeisung oder Akkuentladung' -%}
+    {%- elif x.room > x.target - (einschalt_abstand | float) + 0.00001 -%}{%- set ns.reason = 'PV-Pause: Raum ueber Einschaltgrenze ' ~ (x.target - (einschalt_abstand | float)) ~ ' Grad' -%}
+    {%- elif x.schaltpause != 'idle' -%}{%- set ns.reason = (schaltpause_minuten | int) ~ '-Minuten-Schaltpause nach AUS' -%}
+    {%- elif x.event == t_startfrist -%}{%- set ns.op = 'prepare_heat' -%}{%- set ns.reason = 'Startbedingungen erfuellt: zuerst Heizkoerper schliessen' -%}
+    {%- else -%}{%- set ns.op = 'qualify' -%}{%- set ns.reason = 'Startbedingungen: ' ~ (start_bestaetigung | int) ~ ' Minuten bestaetigen' -%}
+    {%- endif -%}
+    {{ dict(op=ns.op, reason=ns.reason, safe=safe, poor=poor, lease=safe and x.owner and ns.op != 'stop', ir_fault=ns.ir_fault) }}
 triggers:
-  - alias: "Energie-, Raum- oder Schutzdaten geändert"
-    trigger: "state"
-    entity_id: !input soc
-    id: "daten"
-  - alias: "Netzleistung geändert"
-    trigger: "state"
-    entity_id: !input netz
-    id: "daten"
-  - alias: "Batterieleistung geändert"
-    trigger: "state"
-    entity_id: !input akku_leistung
-    id: "daten"
-  - alias: "PV-Leistung geändert"
-    trigger: "state"
-    entity_id: !input pv_leistung
-    id: "daten"
-  - alias: "Hausverbrauch geändert"
-    trigger: "state"
-    entity_id: !input verbrauch
-    id: "daten"
-  - alias: "Raum- oder Außentemperatur geändert"
-    trigger: "state"
-    entity_id: !input raumfuehler
-    id: "daten"
-  - alias: "Außentemperatur geändert"
-    trigger: "state"
-    entity_id: !input aussentemperatur
-    id: "daten"
-  - alias: "Better Thermostat geändert"
+  - alias: "Thermostat: Zustand geändert (heizen/aus/nicht verfügbar)"
     trigger: "state"
     entity_id: !input better_thermostat
-    id: "daten"
-  - alias: "Heizkörperthermostat geändert"
-    trigger: "state"
-    entity_id: !input heizkoerper
-    id: "daten"
-  - alias: "Ventilöffnung geändert"
-    trigger: "state"
-    entity_id: !input ventile
+    to: null
     id: "daten"
   - alias: "Fenster geändert"
     trigger: "state"
     entity_id: !input fensterkontakte
+    to: null
     id: "daten"
   - alias: "Heizprofil oder Klimabedienung geändert"
     trigger: "state"
     entity_id: !input heizprofil
+    to: null
     id: "daten"
   - alias: "Klima-Modus geändert"
     trigger: "state"
     entity_id: !input klima_modus
+    to: null
     id: "daten"
   - alias: "Kühlbefehl der Klimaautomatik geändert"
     trigger: "state"
     entity_id: !input klima_aktiv
+    to: null
     id: "daten"
   - alias: "PV-Heizfreigabe geändert"
     trigger: "state"
     entity_id: !input f_heizfreigabe
+    to: null
     id: "daten"
   - alias: "IR-Prüffreigabe geändert"
     trigger: "state"
     entity_id: !input f_ir_geprueft
+    to: null
     id: "daten"
   - alias: "IR-Fehler quittiert oder gesetzt"
     trigger: "state"
     entity_id: !input f_fehler
+    to: null
     id: "daten"
   - alias: "Startvorbereitung geändert"
     trigger: "state"
     entity_id: !input f_vorbereitung
+    to: null
     id: "daten"
-  - alias: "Raumheizung oder Klimaautomatik ein-/ausgeschaltet"
+  - alias: "Raumheizung ein-/ausgeschaltet"
     trigger: "state"
     entity_id: !input raumheizung_automation
+    to: null
     id: "daten"
   - alias: "Klimaautomatik ein-/ausgeschaltet"
     trigger: "state"
     entity_id: !input klima_automation
+    to: null
     id: "daten"
   - alias: "Frist abgelaufen: Startbestätigung"
     trigger: "event"
@@ -888,6 +951,9 @@ conditions:
   - alias: "Nur Ablauf-Ereignisse der eigenen Timer auswerten"
     condition: "template"
     value_template: "{{ trigger.id != 'timer' or trigger.event.data.entity_id in [t_startfrist, t_mangelfrist, t_wiederholung, t_waermepruefung, t_sperre, t_freigabe, t_schaltpause, t_heizkoerper] }}"
+  - alias: "30-s-Raster nur starten, wenn der Lauf etwas schalten, eine Frist bedienen oder den Status ändern würde"
+    condition: "template"
+    value_template: "{{ trigger.id != 'sicherheit' or x.owner or x.sent or x.pending or x.preparing or not ((d.op in ['blocked', 'wait'] and is_state(t_startfrist, 'idle') and states(status_text) == ('Blockiert: ' ~ d.reason)[:255]) or (d.op == 'qualify' and not is_state(t_startfrist, 'idle') and states(status_text) == (d.reason | string)[:255])) }}"
 actions:
   - alias: "Rückmeldung nach HEIZEN-AUS prüfen (eigener Lauf, danach Ende)"
     if:
@@ -938,12 +1004,44 @@ actions:
                         delay:
                           seconds: "{{ vorlauf_s | int }}"
                   - alias: "Gelernten AUS-Zustand erneut senden"
-                    action: "remote.send_command"
-                    target:
-                      entity_id: "{{ klima_sender }}"
-                    data:
-                      device: "{{ ir_geraet }}"
-                      command: "{{ befehl_heizen_aus }}"
+                    if:
+                      - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                        condition: "template"
+                        value_template: "{{ direkt }}"
+                    then:
+                      - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                        variables:
+                          kg_modus: "{{ (befehl_heizen_aus).split('_')[0] }}"
+                          kg_temperatur: "{%- set t = (befehl_heizen_aus).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                      - alias: "Betriebsart des Klimageräts setzen"
+                        action: "climate.set_hvac_mode"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          hvac_mode: "{{ kg_modus }}"
+                      - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                        if:
+                          - alias: "Temperatur im Befehl enthalten"
+                            condition: "template"
+                            value_template: "{{ kg_temperatur | float > 0 }}"
+                        then:
+                          - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                            delay:
+                              seconds: 1
+                          - alias: "Zieltemperatur des Klimageräts setzen"
+                            action: "climate.set_temperature"
+                            target:
+                              entity_id: "{{ klima_sender }}"
+                            data:
+                              temperature: "{{ kg_temperatur | float }}"
+                    else:
+                      - alias: "IR-Befehl senden"
+                        action: "remote.send_command"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          device: "{{ ir_geraet }}"
+                          command: "{{ befehl_heizen_aus }}"
             else:
               - alias: "IR-Fehler setzen (PV gesperrt bis zur Quittierung)"
                 action: "input_boolean.turn_on"
@@ -967,7 +1065,7 @@ actions:
     variables:
       x: >-
         {%- set ns = namespace(trv_zu=true, ventile_zu=true, alter_max=-999999, alter_min=999999) -%}
-        {%- for t in heizkoerper -%}{%- if not (states(t) in ['heat', 'off'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= 5) -%}{%- set ns.trv_zu = false -%}{%- endif -%}{%- endfor -%}
+        {%- for t in heizkoerper -%}{%- if not ((states(t) in ['heat', 'off', 'auto', 'heat_cool'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= [5, [state_attr(t, 'min_temp') | float(5), 10] | min] | max) or (is_state(t, 'off') and (t == bt or not is_number(state_attr(t, 'temperature'))))) -%}{%- set ns.trv_zu = false -%}{%- endif -%}{%- endfor -%}
         {%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.ventile_zu = false -%}{%- endif -%}{%- endfor -%}
         {%- for e in [soc, netz, akku_leistung, pv_leistung, verbrauch] -%}
         {%- set ts = (state_attr(e, zeitstempel_attribut) if zeitstempel_attribut | trim != '' else (states[e].last_reported if states[e] is not none else none)) -%}
@@ -975,7 +1073,7 @@ actions:
         {%- set ns.alter_max = [ns.alter_max, alt] | max -%}{%- set ns.alter_min = [ns.alter_min, alt] | min -%}
         {%- endfor -%}
         {{ dict(preparing=is_state(f_vorbereitung, 'on'), radiator_deadline=states(t_heizkoerper),
-         radiators_closed=(is_state(bt, 'off') and heizkoerper | count > 0 and ns.trv_zu and ns.ventile_zu),
+         radiators_closed=((is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and is_number(state_attr(bt, 'temperature')) and state_attr(bt, 'temperature') | float(99) <= [5, [state_attr(bt, 'min_temp') | float(5), 10] | min] | max)) and heizkoerper | count > 0 and ns.trv_zu and ns.ventile_zu),
          soc=(states(soc) | float(none)), grid=(states(netz) | float(none)), battery=(states(akku_leistung) | float(none)),
          pv=(states(pv_leistung) | float(none)), load=(states(verbrauch) | float(none)), outdoor=(states(aussen) | float(none)),
          room=(states(raumfuehler) | float(none)), target=(pv_ziel | float), profile=states(heizprofil),
@@ -986,7 +1084,7 @@ actions:
          sent=is_state(f_heizbefehl, 'on'), pending=is_state(f_auftrag, 'on'), fault=is_state(f_fehler, 'on'), retried=is_state(f_wiederholt, 'on'),
          main_on=(this.state == 'on' if this is defined and this.state is defined else true),
          watch_on=is_state(klima_automation, 'on'), profile_on=is_state(raumheizung_automation, 'on'),
-         bt_ready=(states(bt) in ['heat', 'off']), remote_ready=(is_state(klima_sender, 'on') and befehl_heizen != '' and befehl_heizen_aus != ''
+         bt_ready=(states(bt) in ['heat', 'off', 'auto', 'heat_cool']), remote_ready=((states(klima_sender) not in ['unknown', 'unavailable'] if direkt else is_state(klima_sender, 'on')) and befehl_heizen != '' and befehl_heizen_aus != ''
            and (not steckdose_ok or states(klima_steckdose) in ['on', 'off'])),
          leistung_ok=(leistung_ok and is_number(states(klima_leistung))), laeuft=(leistung_ok and states(klima_leistung) | float(0) >= laeuft_ab_w | float),
          leistung=(states(klima_leistung) if leistung_ok else ''),
@@ -1013,7 +1111,7 @@ actions:
         {%- elif x.profile not in pv_profile -%}{%- set ns.reason = 'Heizprofil erlaubt kein PV-Heizen' -%}
         {%- elif not x.cooling_clear -%}{%- set ns.reason = 'Kuehlbetrieb oder manuelle Klimabedienung hat Vorrang' -%}
         {%- elif not x.windows_closed -%}{%- set ns.reason = 'Fenster offen oder unbekannt' -%}
-        {%- elif not x.bt_ready or not x.remote_ready -%}{%- set ns.reason = 'BT oder IR-Sender nicht verfuegbar' -%}
+        {%- elif not x.bt_ready or not x.remote_ready -%}{%- set ns.reason = 'Thermostat oder Klimaanlage/IR-Sender nicht verfuegbar' -%}
         {%- elif x.soc is none or x.grid is none or x.battery is none or x.pv is none or x.load is none or x.outdoor is none or x.room is none or x.target is none -%}{%- set ns.reason = 'Pflichtmesswert ist nicht numerisch' -%}
         {%- elif not (0 <= x.soc <= 100 and -100000 < x.grid < 100000 and -100000 < x.battery < 100000 and 0 <= x.pv < 100000 and 0 <= x.load < 100000 and -40 <= x.outdoor <= 60 and -10 <= x.room <= 50 and 5 < x.target <= 30) -%}{%- set ns.reason = 'Messwert unplausibel oder Raumziel ausserhalb des Bereichs' -%}
         {%- elif x.baseline is none -%}{%- set ns.reason = 'Einstellwert nicht numerisch' -%}
@@ -1037,11 +1135,12 @@ actions:
         {%- elif x.preparing -%}{%- set ns.op = 'wait_radiators' -%}{%- set ns.reason = 'Warte auf Heizkoerper: Frostschutz und Ventile 0 Prozent' -%}
         {%- elif x.owner and x.sent and x.room >= x.target -%}{%- set ns.op = 'cycle_off' -%}{%- set ns.reason = 'PV-Ziel ' ~ x.target ~ ' Grad erreicht: Klima-Pause' -%}
         {%- elif x.owner and x.sent and x.waermepruefung == 'idle' -%}
-        {%- if x.room < x.baseline + x.rise - 0.00001 -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Kein ausreichender Temperaturanstieg in ' ~ (pruef_minuten | int) ~ ' Minuten' -%}
-        {%- else -%}{%- set ns.op = 'proof_reset' -%}{%- set ns.reason = 'Temperaturanstieg erkannt; naechstes Prueffenster' -%}{%- endif -%}
+        {%- if x.room >= x.baseline + x.rise - 0.00001 -%}{%- set ns.op = 'proof_reset' -%}{%- set ns.reason = 'Temperaturanstieg erkannt; naechstes Prueffenster' -%}
+        {%- elif x.room_age >= (pruef_minuten | int) * 60 -%}{%- set ns.op = 'proof_extend' -%}{%- set ns.reason = 'Raumfuehler hat im Prueffenster nicht gemeldet: Waermepruefung verlaengert' -%}
+        {%- else -%}{%- set ns.op = 'stop' -%}{%- set ns.reason = 'Kein ausreichender Temperaturanstieg in ' ~ (pruef_minuten | int) ~ ' Minuten' -%}{%- endif -%}
         {%- elif x.owner and x.sent and x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft -%}{%- set ns.op = 'stop' -%}{%- set ns.ir_fault = true -%}{%- set ns.reason = 'Klimaanlage reagiert auch auf die IR-Wiederholung nicht (' ~ x.leistung ~ ' W)' -%}
         {%- elif x.owner and x.sent and not x.retried and x.leistung_ok and x.event == t_wiederholung and not x.laeuft and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung: Klimaanlage nimmt nur ' ~ x.leistung ~ ' W auf' -%}
-        {%- elif x.owner and x.sent and not x.retried and x.ir_wiederholung == 'idle' and not x.leistung_ok and x.room < x.baseline + x.rise - 0.00001 and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung wegen fehlendem Temperaturanstieg' -%}
+        {%- elif x.owner and x.sent and not x.retried and x.ir_wiederholung == 'idle' and not x.leistung_ok and x.room < x.baseline + x.rise - 0.00001 and x.room_age < (wiederholung_minuten | int) * 60 and not poor -%}{%- set ns.op = 'retry' -%}{%- set ns.reason = 'Einmalige IR-Wiederholung wegen fehlendem Temperaturanstieg' -%}
         {%- elif x.owner and x.sent -%}{%- set ns.op = 'active' -%}{%- set ns.reason = 'PV heizt angefordert' -%}
         {%- elif x.wiederanlaufsperre != 'idle' -%}{%- set ns.reason = (sperre_minuten | int) ~ '-Minuten-Wiederanlaufsperre' -%}
         {%- elif not x.owner and x.soc < soc_start | float -%}{%- set ns.reason = 'Akku unter ' ~ (soc_start | int) ~ ' Prozent' -%}
@@ -1161,7 +1260,7 @@ actions:
                   entity_id: "{{ f_auftrag }}"
               - alias: "Nur senden, wenn alle Heizkörper sicher geschlossen sind"
                 condition: "template"
-                value_template: "{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not (states(t) in ['heat', 'off'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= 5) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{{ is_state(bt, 'off') and heizkoerper | count > 0 and ns.zu }}"
+                value_template: "{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not ((states(t) in ['heat', 'off', 'auto', 'heat_cool'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= [5, [state_attr(t, 'min_temp') | float(5), 10] | min] | max) or (is_state(t, 'off') and (t == bt or not is_number(state_attr(t, 'temperature'))))) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{{ (is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and is_number(state_attr(bt, 'temperature')) and state_attr(bt, 'temperature') | float(99) <= [5, [state_attr(bt, 'min_temp') | float(5), 10] | min] | max)) and heizkoerper | count > 0 and ns.zu }}"
               - alias: "Stromversorgung der Klimaanlage sicherstellen"
                 if:
                   - alias: "Steckdose eingerichtet und nicht eingeschaltet"
@@ -1184,12 +1283,44 @@ actions:
                     delay:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "Gelernten Vollzustand HEIZEN senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_heizen }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_heizen).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_heizen).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_heizen }}"
               - alias: "Heizbefehl als aktiv markieren"
                 action: "input_boolean.turn_on"
                 target:
@@ -1306,12 +1437,44 @@ actions:
                     delay:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "Gelernten AUS-Zustand senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_heizen_aus }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_heizen_aus).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_heizen_aus).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_heizen_aus }}"
               - alias: "Heizbefehl zurücknehmen"
                 action: "input_boolean.turn_off"
                 target:
@@ -1367,7 +1530,7 @@ actions:
                   entity_id: "{{ f_auftrag }}"
               - alias: "Nur senden, wenn alle Heizkörper sicher geschlossen sind"
                 condition: "template"
-                value_template: "{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not (states(t) in ['heat', 'off'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= 5) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{{ is_state(bt, 'off') and heizkoerper | count > 0 and ns.zu }}"
+                value_template: "{%- set ns = namespace(zu=true) -%}{%- for t in heizkoerper -%}{%- if not ((states(t) in ['heat', 'off', 'auto', 'heat_cool'] and is_number(state_attr(t, 'temperature')) and state_attr(t, 'temperature') | float(99) <= [5, [state_attr(t, 'min_temp') | float(5), 10] | min] | max) or (is_state(t, 'off') and (t == bt or not is_number(state_attr(t, 'temperature'))))) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{%- for v in ventile -%}{%- if not (is_number(states(v)) and states(v) | float(99) == 0) -%}{%- set ns.zu = false -%}{%- endif -%}{%- endfor -%}{{ (is_state(bt, 'off') or ('off' not in (state_attr(bt, 'hvac_modes') or ['off']) and is_number(state_attr(bt, 'temperature')) and state_attr(bt, 'temperature') | float(99) <= [5, [state_attr(bt, 'min_temp') | float(5), 10] | min] | max)) and heizkoerper | count > 0 and ns.zu }}"
               - alias: "Stromversorgung der Klimaanlage sicherstellen"
                 if:
                   - alias: "Steckdose eingerichtet und nicht eingeschaltet"
@@ -1390,12 +1553,44 @@ actions:
                     delay:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "Gelernten Vollzustand HEIZEN senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_heizen }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_heizen).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_heizen).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_heizen }}"
               - alias: "Heizbefehl als aktiv markieren"
                 action: "input_boolean.turn_on"
                 target:
@@ -1422,6 +1617,24 @@ actions:
                   entity_id: "{{ status_text }}"
                 data:
                   value: "{{ (d.reason)[:255] }}"
+      - alias: "Raumfühler hat im Prüffenster nicht gemeldet: Wärmeprüfung verlängern (Referenz bleibt)"
+        conditions:
+          - alias: "Prüfung ohne neuen Messwert"
+            condition: "template"
+            value_template: "{{ d.op == 'proof_extend' }}"
+        sequence:
+          - alias: "Wärmeprüfung verlängern"
+            action: "timer.start"
+            target:
+              entity_id: "{{ t_waermepruefung }}"
+            data:
+              duration: "{{ '%02d:%02d:00' % ((pruef_minuten | int) // 60, (pruef_minuten | int) % 60) }}"
+          - alias: "Sichtbaren PV-Status aktualisieren"
+            action: "input_text.set_value"
+            target:
+              entity_id: "{{ status_text }}"
+            data:
+              value: "{{ (d.reason)[:255] }}"
       - alias: "Temperaturwirkung vorhanden: neues Prüffenster"
         conditions:
           - alias: "Prüfung bestanden"
@@ -1501,12 +1714,44 @@ actions:
                     delay:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "Gelernten AUS-Zustand senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_heizen_aus }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_heizen_aus).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_heizen_aus).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_heizen_aus }}"
               - alias: "Heizbefehl zurücknehmen"
                 action: "input_boolean.turn_off"
                 target:

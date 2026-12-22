@@ -23,7 +23,7 @@ def inputs():
             "raum_schluessel": {"name": "Raumkennung", "default": "raum", "description": "Wie in der Raumheizungssteuerung, z. B. `kinderzimmer`.", "selector": {"text": {}}},
             "klima_schalter": {"name": "Schaltsteckdose der Klimaanlage", "description": "Schalter (z. B. Zigbee-Steckdose), der die Klimaanlage ein- und ausschaltet.",
                                "selector": sel_entity(["switch", "input_boolean"])},
-            "raumfuehler": {"name": "Raumtemperatur", "description": "Externer Raumfühler oder das Better Thermostat des Raums.",
+            "raumfuehler": {"name": "Raumtemperatur", "description": "Externer Raumfühler oder das Thermostat des Raums.",
                             "selector": {"entity": {"filter": [{"domain": ["sensor"], "device_class": ["temperature"]}, {"domain": ["climate"]}]}}},
             "fensterkontakte": {"name": "Fensterkontakte für die Klimaanlage", "default": [],
                                 "description": "Kontakte, deren Öffnen die Klimaanlage pausiert.",
@@ -79,7 +79,10 @@ def variablen():
 def trigger():
     return [
         {"alias": "Nach dem Start von Home Assistant: Zustand prüfen", "trigger": "homeassistant", "event": "start", "id": "ha_start"},
-        {"alias": "Raumtemperatur geändert", "trigger": "state", "entity_id": Inp("raumfuehler"), "id": "raumtemperatur"},
+        # Raumtemperatur: Fühler-Wert oder current_temperature des Better Thermostat – nicht jede andere Attributänderung (Auslöser-Prüfung 26.11.2026)
+        {"alias": "Raumtemperatur geändert (Raumfühler)", "trigger": "state", "entity_id": Inp("raumfuehler"), "to": None, "id": "raumtemperatur"},
+        {"alias": "Raumtemperatur geändert (Thermostat)", "trigger": "state", "entity_id": Inp("raumfuehler"), "attribute": "current_temperature",
+         "id": "raumtemperatur"},
         {"alias": "Klima-Modus geändert", "trigger": "state", "entity_id": Inp("klima_modus"), "id": "modus"},
         {"alias": "Automatik-Zieltemperatur geändert", "trigger": "state", "entity_id": Inp("zieltemperatur"), "id": "zieltemperatur"},
         {"alias": "Heizprofil der Raumheizung geändert", "trigger": "state", "entity_id": Inp("heizprofil"), "id": "heizprofil"},
@@ -178,7 +181,7 @@ def blueprint():
     return {
         "blueprint": {
             "name": "Klimaautomatik Steckdose (Raum)",
-            "description": "Paketversion 1.6.0 · " + (
+            "description": "Paketversion 1.9.0 · " + (
                 "Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Klimaanlagen, die über eine Schaltsteckdose ein- und "
                 "ausgeschaltet werden. Betriebsarten Aus, Automatik Kühlen (Ein- und Ausschalt-Abstand um die Zieltemperatur) und Manuell Kühlen "
                 "(Dauerbetrieb). Kühlen nur in freigegebenen Heizprofilen, Fensterpause, optional nur bei Anwesenheit (beim Verlassen aus)."),

@@ -2,7 +2,7 @@
 # Erzeugt mit tools/build_klima.py
 blueprint:
   name: "Klimaautomatik (Raum)"
-  description: "Paketversion 1.6.0 · Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Räume mit Klimaanlage (IR-Steuerung, z. B. Broadlink). Betriebsarten Aus, Automatik Kühlen (Hysterese und Stufentabelle) und Manuell Kühlen. Kühlen nur, wenn die Raumheizung in einem freigegebenen Profil steht (Standard Sommer/Aus), alle Fenster zu sind und es draußen warm genug ist. Fensterpause mit Wiederherstellung, Schutz bei ungültigen Sensoren, sichere Wiederherstellung nach Neustarts. Arbeitet mit „PV-Überschussheizen“ zusammen: Bedienung hat Vorrang, Notrückgabe bei Ausfall der PV-Automation. Optional mit schaltbarer Messsteckdose: Steckdose bleibt dauerhaft eingeschaltet (vor jedem Befehl gesichert), Rückmeldung über die Leistung mit einmaliger Wiederholung und Meldung."
+  description: "Paketversion 1.11.0 · Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Räume mit Klimaanlage (IR-Steuerung, z. B. Broadlink). Betriebsarten Aus, Automatik Kühlen (Hysterese und Stufentabelle) und Manuell Kühlen. Kühlen nur, wenn die Raumheizung in einem freigegebenen Profil steht (Standard Sommer/Aus), alle Fenster zu sind und es draußen warm genug ist. Fensterpause mit Wiederherstellung, Schutz bei ungültigen Sensoren, sichere Wiederherstellung nach Neustarts. Arbeitet mit „PV-Überschussheizen“ zusammen: Bedienung hat Vorrang, Notrückgabe bei Ausfall der PV-Automation. Optional mit schaltbarer Messsteckdose: Steckdose bleibt dauerhaft eingeschaltet (vor jedem Befehl gesichert), Rückmeldung über die Leistung mit einmaliger Wiederholung und Meldung."
   domain: "automation"
   author: "HA-Heizung-Universal"
   homeassistant:
@@ -24,13 +24,14 @@ blueprint:
           selector:
             text: {}
         klima_sender:
-          name: "IR-Sender der Klimaanlage"
-          description: "Remote-Entität (z. B. Broadlink), die die gelernten Klimabefehle sendet."
+          name: "Klimaanlage: IR-Sender oder Klimagerät"
+          description: "IR-Sender (remote, z. B. Broadlink), der die gelernten Befehle sendet – oder das Klimagerät selbst (climate), wenn es in Home Assistant eingebunden ist (z. B. über WLAN). Beim Klimagerät lauten die Befehle `cool_{stufe}`, `heat_{stufe}` und `off`; angelernt wird nichts."
           selector:
             entity:
               filter:
                 - domain:
                     - "remote"
+                    - "climate"
               multiple: false
         ir_geraet:
           name: "Gerätename der gelernten Befehle"
@@ -40,7 +41,7 @@ blueprint:
             text: {}
         raumfuehler:
           name: "Raumtemperatur"
-          description: "Externer Raumfühler oder das Better Thermostat des Raums."
+          description: "Externer Raumfühler oder das Thermostat des Raums."
           selector:
             entity:
               filter:
@@ -596,6 +597,7 @@ variables:
   produktiv: "{{ ausgabe_modus == 'produktiv' }}"
   pv_ok: "{{ pv_aktiv and pv_heizbefehl is string and pv_heizbefehl != '' and pv_auftrag is string and pv_auftrag != '' and pv_freigabe is string and pv_freigabe != '' }}"
   ir_cfg_text: "{{ ('v=1|s=' ~ klima_sender ~ '|g=' ~ ir_geraet ~ '|h=' ~ (befehl_heizen | replace('{luefter}', luefter)) ~ '|ha=' ~ (befehl_heizen_aus | replace('{luefter}', luefter)))[:255] }}"
+  direkt: "{{ klima_sender is string and klima_sender.startswith('climate.') }}"
   normal_ids:
     - "raumtemperatur"
     - "aussentemperatur"
@@ -612,13 +614,25 @@ triggers:
     trigger: "event"
     event_type: "automation_reloaded"
     id: "reload"
-  - alias: "Raumtemperatur geändert"
+  - alias: "Raumtemperatur geändert (Raumfühler)"
     trigger: "state"
     entity_id: !input raumfuehler
+    to: null
     id: "raumtemperatur"
-  - alias: "Außentemperatur geändert"
+  - alias: "Raumtemperatur geändert (Thermostat)"
     trigger: "state"
+    entity_id: !input raumfuehler
+    attribute: "current_temperature"
+    id: "raumtemperatur"
+  - alias: "Außentemperatur steigt über „Kühlen erst ab“"
+    trigger: "numeric_state"
     entity_id: !input aussentemperatur
+    above: !input aussen_min
+    id: "aussentemperatur"
+  - alias: "Außentemperatur fällt unter „Kühlen erst ab“"
+    trigger: "numeric_state"
+    entity_id: !input aussentemperatur
+    below: !input aussen_min
     id: "aussentemperatur"
   - alias: "Klima-Modus geändert"
     trigger: "state"
@@ -702,7 +716,10 @@ triggers:
     to: "off"
     for: "{{ '%02d:%02d:00' % ((pruef_aus_tv | int * 2) // 60, (pruef_aus_tv | int * 2) % 60) }}"
     id: "pruef_aus2"
-conditions: []
+conditions:
+  - alias: "PV-Notrückgabeprüfung nur, solange PV einen Heizbefehl oder IR-Auftrag hält"
+    condition: "template"
+    value_template: "{{ trigger.id != 'pv_pruefung' or (pv_ok and (is_state(pv_heizbefehl, 'on') or is_state(pv_auftrag, 'on'))) }}"
 actions:
   - alias: "Gemeinsame IR-Konfiguration für das PV-Überschussheizen veröffentlichen"
     if:
@@ -933,16 +950,16 @@ actions:
                                               seconds: "{{ vorlauf_s | int }}"
                                       - alias: "IR-Sender prüfen"
                                         if:
-                                          - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                                          - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                                             condition: "template"
-                                            value_template: "{{ not is_state(klima_sender, 'on') }}"
+                                            value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                                         then:
                                           - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                                             action: "persistent_notification.create"
                                             data:
                                               notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                                               title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                                              message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                                              message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                                           - alias: "Im Logbuch festhalten"
                                             action: "logbook.log"
                                             data:
@@ -953,12 +970,44 @@ actions:
                                             stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                                             error: true
                                       - alias: "Kühlbefehl mit Stufe senden"
-                                        action: "remote.send_command"
-                                        target:
-                                          entity_id: "{{ klima_sender }}"
-                                        data:
-                                          device: "{{ ir_geraet }}"
-                                          command: "{{ befehl_kuehlen | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                                        if:
+                                          - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                                            condition: "template"
+                                            value_template: "{{ direkt }}"
+                                        then:
+                                          - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                                            variables:
+                                              kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                                              kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                                          - alias: "Betriebsart des Klimageräts setzen"
+                                            action: "climate.set_hvac_mode"
+                                            target:
+                                              entity_id: "{{ klima_sender }}"
+                                            data:
+                                              hvac_mode: "{{ kg_modus }}"
+                                          - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                                            if:
+                                              - alias: "Temperatur im Befehl enthalten"
+                                                condition: "template"
+                                                value_template: "{{ kg_temperatur | float > 0 }}"
+                                            then:
+                                              - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                                                delay:
+                                                  seconds: 1
+                                              - alias: "Zieltemperatur des Klimageräts setzen"
+                                                action: "climate.set_temperature"
+                                                target:
+                                                  entity_id: "{{ klima_sender }}"
+                                                data:
+                                                  temperature: "{{ kg_temperatur | float }}"
+                                        else:
+                                          - alias: "IR-Befehl senden"
+                                            action: "remote.send_command"
+                                            target:
+                                              entity_id: "{{ klima_sender }}"
+                                            data:
+                                              device: "{{ ir_geraet }}"
+                                              command: "{{ befehl_kuehlen | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter) }}"
                                   - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
                                     repeat:
                                       for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -1015,16 +1064,16 @@ actions:
                                                     seconds: "{{ vorlauf_s | int }}"
                                             - alias: "IR-Sender prüfen"
                                               if:
-                                                - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                                                - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                                                   condition: "template"
-                                                  value_template: "{{ not is_state(klima_sender, 'on') }}"
+                                                  value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                                               then:
                                                 - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                                                   action: "persistent_notification.create"
                                                   data:
                                                     notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                                                     title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                                                    message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                                                    message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                                                 - alias: "Im Logbuch festhalten"
                                                   action: "logbook.log"
                                                   data:
@@ -1035,12 +1084,44 @@ actions:
                                                   stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                                                   error: true
                                             - alias: "Zusatzbefehl mit Stufe senden"
-                                              action: "remote.send_command"
-                                              target:
-                                                entity_id: "{{ klima_sender }}"
-                                              data:
-                                                device: "{{ ir_geraet }}"
-                                                command: "{{ repeat.item | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                                              if:
+                                                - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                                                  condition: "template"
+                                                  value_template: "{{ direkt }}"
+                                              then:
+                                                - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                                                  variables:
+                                                    kg_modus: "{{ (repeat.item | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                                                    kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                                                - alias: "Betriebsart des Klimageräts setzen"
+                                                  action: "climate.set_hvac_mode"
+                                                  target:
+                                                    entity_id: "{{ klima_sender }}"
+                                                  data:
+                                                    hvac_mode: "{{ kg_modus }}"
+                                                - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                                                  if:
+                                                    - alias: "Temperatur im Befehl enthalten"
+                                                      condition: "template"
+                                                      value_template: "{{ kg_temperatur | float > 0 }}"
+                                                  then:
+                                                    - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                                                      delay:
+                                                        seconds: 1
+                                                    - alias: "Zieltemperatur des Klimageräts setzen"
+                                                      action: "climate.set_temperature"
+                                                      target:
+                                                        entity_id: "{{ klima_sender }}"
+                                                      data:
+                                                        temperature: "{{ kg_temperatur | float }}"
+                                              else:
+                                                - alias: "IR-Befehl senden"
+                                                  action: "remote.send_command"
+                                                  target:
+                                                    entity_id: "{{ klima_sender }}"
+                                                  data:
+                                                    device: "{{ ir_geraet }}"
+                                                    command: "{{ repeat.item | replace('{stufe}', (r_stufe | int) | string) | replace('{luefter}', luefter) }}"
                                   - alias: "Gesendete Stufe merken"
                                     action: "input_number.set_value"
                                     target:
@@ -1149,16 +1230,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -1169,12 +1250,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Klimaanlage per IR ausschalten"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
           - alias: "Kühlbefehl als inaktiv markieren"
             action: "input_boolean.turn_off"
             target:
@@ -1291,16 +1404,16 @@ actions:
                           seconds: "{{ vorlauf_s | int }}"
                   - alias: "IR-Sender prüfen"
                     if:
-                      - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                      - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                         condition: "template"
-                        value_template: "{{ not is_state(klima_sender, 'on') }}"
+                        value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                     then:
                       - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                         action: "persistent_notification.create"
                         data:
                           notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                           title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                          message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                          message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                       - alias: "Im Logbuch festhalten"
                         action: "logbook.log"
                         data:
@@ -1311,12 +1424,44 @@ actions:
                         stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                         error: true
                   - alias: "Kühlbefehl mit Stufe senden"
-                    action: "remote.send_command"
-                    target:
-                      entity_id: "{{ klima_sender }}"
-                    data:
-                      device: "{{ ir_geraet }}"
-                      command: "{{ befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                    if:
+                      - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                        condition: "template"
+                        value_template: "{{ direkt }}"
+                    then:
+                      - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                        variables:
+                          kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                          kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                      - alias: "Betriebsart des Klimageräts setzen"
+                        action: "climate.set_hvac_mode"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          hvac_mode: "{{ kg_modus }}"
+                      - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                        if:
+                          - alias: "Temperatur im Befehl enthalten"
+                            condition: "template"
+                            value_template: "{{ kg_temperatur | float > 0 }}"
+                        then:
+                          - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                            delay:
+                              seconds: 1
+                          - alias: "Zieltemperatur des Klimageräts setzen"
+                            action: "climate.set_temperature"
+                            target:
+                              entity_id: "{{ klima_sender }}"
+                            data:
+                              temperature: "{{ kg_temperatur | float }}"
+                    else:
+                      - alias: "IR-Befehl senden"
+                        action: "remote.send_command"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          device: "{{ ir_geraet }}"
+                          command: "{{ befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
               - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
                 repeat:
                   for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -1373,16 +1518,16 @@ actions:
                                 seconds: "{{ vorlauf_s | int }}"
                         - alias: "IR-Sender prüfen"
                           if:
-                            - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                            - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                               condition: "template"
-                              value_template: "{{ not is_state(klima_sender, 'on') }}"
+                              value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                           then:
                             - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                               action: "persistent_notification.create"
                               data:
                                 notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                                 title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                                message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                                message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                             - alias: "Im Logbuch festhalten"
                               action: "logbook.log"
                               data:
@@ -1393,12 +1538,44 @@ actions:
                               stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                               error: true
                         - alias: "Zusatzbefehl mit Stufe senden"
-                          action: "remote.send_command"
-                          target:
-                            entity_id: "{{ klima_sender }}"
-                          data:
-                            device: "{{ ir_geraet }}"
-                            command: "{{ repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                          if:
+                            - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                              condition: "template"
+                              value_template: "{{ direkt }}"
+                          then:
+                            - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                              variables:
+                                kg_modus: "{{ (repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                                kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                            - alias: "Betriebsart des Klimageräts setzen"
+                              action: "climate.set_hvac_mode"
+                              target:
+                                entity_id: "{{ klima_sender }}"
+                              data:
+                                hvac_mode: "{{ kg_modus }}"
+                            - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                              if:
+                                - alias: "Temperatur im Befehl enthalten"
+                                  condition: "template"
+                                  value_template: "{{ kg_temperatur | float > 0 }}"
+                              then:
+                                - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                                  delay:
+                                    seconds: 1
+                                - alias: "Zieltemperatur des Klimageräts setzen"
+                                  action: "climate.set_temperature"
+                                  target:
+                                    entity_id: "{{ klima_sender }}"
+                                  data:
+                                    temperature: "{{ kg_temperatur | float }}"
+                          else:
+                            - alias: "IR-Befehl senden"
+                              action: "remote.send_command"
+                              target:
+                                entity_id: "{{ klima_sender }}"
+                              data:
+                                device: "{{ ir_geraet }}"
+                                command: "{{ repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
               - alias: "Gesendete Stufe merken"
                 action: "input_number.set_value"
                 target:
@@ -1478,16 +1655,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -1498,12 +1675,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Klimaanlage per IR ausschalten"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
           - alias: "Letzte Stufe zurücksetzen"
             action: "input_number.set_value"
             target:
@@ -1595,16 +1804,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -1615,12 +1824,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Klimaanlage per IR ausschalten"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
           - alias: "1 s warten"
             delay:
               seconds: 1
@@ -1712,16 +1953,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -1732,12 +1973,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Kühlbefehl mit Stufe senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_kuehlen | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_kuehlen | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
             repeat:
               for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -1794,16 +2067,16 @@ actions:
                             seconds: "{{ vorlauf_s | int }}"
                     - alias: "IR-Sender prüfen"
                       if:
-                        - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                        - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                           condition: "template"
-                          value_template: "{{ not is_state(klima_sender, 'on') }}"
+                          value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                       then:
                         - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                           action: "persistent_notification.create"
                           data:
                             notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                             title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                            message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                            message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                         - alias: "Im Logbuch festhalten"
                           action: "logbook.log"
                           data:
@@ -1814,12 +2087,44 @@ actions:
                           stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                           error: true
                     - alias: "Zusatzbefehl mit Stufe senden"
-                      action: "remote.send_command"
-                      target:
-                        entity_id: "{{ klima_sender }}"
-                      data:
-                        device: "{{ ir_geraet }}"
-                        command: "{{ repeat.item | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                      if:
+                        - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                          condition: "template"
+                          value_template: "{{ direkt }}"
+                      then:
+                        - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                          variables:
+                            kg_modus: "{{ (repeat.item | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                            kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                        - alias: "Betriebsart des Klimageräts setzen"
+                          action: "climate.set_hvac_mode"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            hvac_mode: "{{ kg_modus }}"
+                        - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                          if:
+                            - alias: "Temperatur im Befehl enthalten"
+                              condition: "template"
+                              value_template: "{{ kg_temperatur | float > 0 }}"
+                          then:
+                            - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                              delay:
+                                seconds: 1
+                            - alias: "Zieltemperatur des Klimageräts setzen"
+                              action: "climate.set_temperature"
+                              target:
+                                entity_id: "{{ klima_sender }}"
+                              data:
+                                temperature: "{{ kg_temperatur | float }}"
+                      else:
+                        - alias: "IR-Befehl senden"
+                          action: "remote.send_command"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            device: "{{ ir_geraet }}"
+                            command: "{{ repeat.item | replace('{stufe}', (m_stufe | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Gesendete Stufe merken"
             action: "input_number.set_value"
             target:
@@ -1905,16 +2210,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -1925,12 +2230,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Kühlbefehl mit Stufe senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_kuehlen | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
             repeat:
               for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -1987,16 +2324,16 @@ actions:
                             seconds: "{{ vorlauf_s | int }}"
                     - alias: "IR-Sender prüfen"
                       if:
-                        - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                        - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                           condition: "template"
-                          value_template: "{{ not is_state(klima_sender, 'on') }}"
+                          value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                       then:
                         - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                           action: "persistent_notification.create"
                           data:
                             notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                             title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                            message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                            message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                         - alias: "Im Logbuch festhalten"
                           action: "logbook.log"
                           data:
@@ -2007,12 +2344,44 @@ actions:
                           stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                           error: true
                     - alias: "Zusatzbefehl mit Stufe senden"
-                      action: "remote.send_command"
-                      target:
-                        entity_id: "{{ klima_sender }}"
-                      data:
-                        device: "{{ ir_geraet }}"
-                        command: "{{ repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
+                      if:
+                        - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                          condition: "template"
+                          value_template: "{{ direkt }}"
+                      then:
+                        - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                          variables:
+                            kg_modus: "{{ (repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                            kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                        - alias: "Betriebsart des Klimageräts setzen"
+                          action: "climate.set_hvac_mode"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            hvac_mode: "{{ kg_modus }}"
+                        - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                          if:
+                            - alias: "Temperatur im Befehl enthalten"
+                              condition: "template"
+                              value_template: "{{ kg_temperatur | float > 0 }}"
+                          then:
+                            - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                              delay:
+                                seconds: 1
+                            - alias: "Zieltemperatur des Klimageräts setzen"
+                              action: "climate.set_temperature"
+                              target:
+                                entity_id: "{{ klima_sender }}"
+                              data:
+                                temperature: "{{ kg_temperatur | float }}"
+                      else:
+                        - alias: "IR-Befehl senden"
+                          action: "remote.send_command"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            device: "{{ ir_geraet }}"
+                            command: "{{ repeat.item | replace('{stufe}', (auto_stufe | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Gesendete Stufe merken"
             action: "input_number.set_value"
             target:
@@ -2095,16 +2464,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -2115,12 +2484,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Klimaanlage per IR ausschalten"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
           - alias: "2 s warten"
             delay:
               seconds: 2
@@ -2140,13 +2541,45 @@ actions:
             condition: "template"
             value_template: "{{ entscheidung == 'pv_rueckgabe' }}"
         sequence:
-          - alias: "Klimaanlage per IR ausschalten"
-            action: "remote.send_command"
-            target:
-              entity_id: "{{ klima_sender }}"
-            data:
-              device: "{{ ir_geraet }}"
-              command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+          - alias: "Klimaanlage ausschalten"
+            if:
+              - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                condition: "template"
+                value_template: "{{ direkt }}"
+            then:
+              - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                variables:
+                  kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                  kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+              - alias: "Betriebsart des Klimageräts setzen"
+                action: "climate.set_hvac_mode"
+                target:
+                  entity_id: "{{ klima_sender }}"
+                data:
+                  hvac_mode: "{{ kg_modus }}"
+              - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                if:
+                  - alias: "Temperatur im Befehl enthalten"
+                    condition: "template"
+                    value_template: "{{ kg_temperatur | float > 0 }}"
+                then:
+                  - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                    delay:
+                      seconds: 1
+                  - alias: "Zieltemperatur des Klimageräts setzen"
+                    action: "climate.set_temperature"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      temperature: "{{ kg_temperatur | float }}"
+            else:
+              - alias: "IR-Befehl senden"
+                action: "remote.send_command"
+                target:
+                  entity_id: "{{ klima_sender }}"
+                data:
+                  device: "{{ ir_geraet }}"
+                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
             continue_on_error: true
           - alias: "PV-Heizbefehl zurücknehmen"
             action: "input_boolean.turn_off"
@@ -2308,16 +2741,16 @@ actions:
                               seconds: "{{ vorlauf_s | int }}"
                       - alias: "IR-Sender prüfen"
                         if:
-                          - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                          - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                             condition: "template"
-                            value_template: "{{ not is_state(klima_sender, 'on') }}"
+                            value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                         then:
                           - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                             action: "persistent_notification.create"
                             data:
                               notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                               title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                              message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                              message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                           - alias: "Im Logbuch festhalten"
                             action: "logbook.log"
                             data:
@@ -2328,12 +2761,44 @@ actions:
                             stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                             error: true
                       - alias: "Kühlbefehl mit Stufe senden"
-                        action: "remote.send_command"
-                        target:
-                          entity_id: "{{ klima_sender }}"
-                        data:
-                          device: "{{ ir_geraet }}"
-                          command: "{{ befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
+                        if:
+                          - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                            condition: "template"
+                            value_template: "{{ direkt }}"
+                        then:
+                          - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                            variables:
+                              kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                              kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                          - alias: "Betriebsart des Klimageräts setzen"
+                            action: "climate.set_hvac_mode"
+                            target:
+                              entity_id: "{{ klima_sender }}"
+                            data:
+                              hvac_mode: "{{ kg_modus }}"
+                          - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                            if:
+                              - alias: "Temperatur im Befehl enthalten"
+                                condition: "template"
+                                value_template: "{{ kg_temperatur | float > 0 }}"
+                            then:
+                              - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                                delay:
+                                  seconds: 1
+                              - alias: "Zieltemperatur des Klimageräts setzen"
+                                action: "climate.set_temperature"
+                                target:
+                                  entity_id: "{{ klima_sender }}"
+                                data:
+                                  temperature: "{{ kg_temperatur | float }}"
+                        else:
+                          - alias: "IR-Befehl senden"
+                            action: "remote.send_command"
+                            target:
+                              entity_id: "{{ klima_sender }}"
+                            data:
+                              device: "{{ ir_geraet }}"
+                              command: "{{ befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
                   - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
                     repeat:
                       for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -2390,16 +2855,16 @@ actions:
                                     seconds: "{{ vorlauf_s | int }}"
                             - alias: "IR-Sender prüfen"
                               if:
-                                - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                                - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                                   condition: "template"
-                                  value_template: "{{ not is_state(klima_sender, 'on') }}"
+                                  value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                               then:
                                 - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                                   action: "persistent_notification.create"
                                   data:
                                     notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                                     title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                                    message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                                    message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                                 - alias: "Im Logbuch festhalten"
                                   action: "logbook.log"
                                   data:
@@ -2410,12 +2875,44 @@ actions:
                                   stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                                   error: true
                             - alias: "Zusatzbefehl mit Stufe senden"
-                              action: "remote.send_command"
-                              target:
-                                entity_id: "{{ klima_sender }}"
-                              data:
-                                device: "{{ ir_geraet }}"
-                                command: "{{ repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
+                              if:
+                                - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                                  condition: "template"
+                                  value_template: "{{ direkt }}"
+                              then:
+                                - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                                  variables:
+                                    kg_modus: "{{ (repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                                    kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                                - alias: "Betriebsart des Klimageräts setzen"
+                                  action: "climate.set_hvac_mode"
+                                  target:
+                                    entity_id: "{{ klima_sender }}"
+                                  data:
+                                    hvac_mode: "{{ kg_modus }}"
+                                - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                                  if:
+                                    - alias: "Temperatur im Befehl enthalten"
+                                      condition: "template"
+                                      value_template: "{{ kg_temperatur | float > 0 }}"
+                                  then:
+                                    - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                                      delay:
+                                        seconds: 1
+                                    - alias: "Zieltemperatur des Klimageräts setzen"
+                                      action: "climate.set_temperature"
+                                      target:
+                                        entity_id: "{{ klima_sender }}"
+                                      data:
+                                        temperature: "{{ kg_temperatur | float }}"
+                              else:
+                                - alias: "IR-Befehl senden"
+                                  action: "remote.send_command"
+                                  target:
+                                    entity_id: "{{ klima_sender }}"
+                                  data:
+                                    device: "{{ ir_geraet }}"
+                                    command: "{{ repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
                   - alias: "Gesendete Stufe merken"
                     action: "input_number.set_value"
                     target:
@@ -2472,16 +2969,16 @@ actions:
                           seconds: "{{ vorlauf_s | int }}"
                   - alias: "IR-Sender prüfen"
                     if:
-                      - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                      - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                         condition: "template"
-                        value_template: "{{ not is_state(klima_sender, 'on') }}"
+                        value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                     then:
                       - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                         action: "persistent_notification.create"
                         data:
                           notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                           title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                          message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                          message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                       - alias: "Im Logbuch festhalten"
                         action: "logbook.log"
                         data:
@@ -2492,12 +2989,44 @@ actions:
                         stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                         error: true
                   - alias: "Sicherheitshalber Aus senden (manche Klimaanlagen laufen nach Stromrückkehr von selbst weiter)"
-                    action: "remote.send_command"
-                    target:
-                      entity_id: "{{ klima_sender }}"
-                    data:
-                      device: "{{ ir_geraet }}"
-                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                    if:
+                      - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                        condition: "template"
+                        value_template: "{{ direkt }}"
+                    then:
+                      - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                        variables:
+                          kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                          kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                      - alias: "Betriebsart des Klimageräts setzen"
+                        action: "climate.set_hvac_mode"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          hvac_mode: "{{ kg_modus }}"
+                      - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                        if:
+                          - alias: "Temperatur im Befehl enthalten"
+                            condition: "template"
+                            value_template: "{{ kg_temperatur | float > 0 }}"
+                        then:
+                          - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                            delay:
+                              seconds: 1
+                          - alias: "Zieltemperatur des Klimageräts setzen"
+                            action: "climate.set_temperature"
+                            target:
+                              entity_id: "{{ klima_sender }}"
+                            data:
+                              temperature: "{{ kg_temperatur | float }}"
+                    else:
+                      - alias: "IR-Befehl senden"
+                        action: "remote.send_command"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          device: "{{ ir_geraet }}"
+                          command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
       - alias: "Rückmeldung: Klimaanlage läuft nach dem Einschaltbefehl nicht – einmal wiederholen"
         conditions:
           - alias: "Nachsenden Ein"
@@ -2573,16 +3102,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -2593,12 +3122,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Kühlbefehl mit Stufe senden"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_kuehlen | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Zusatzbefehle nacheinander senden, falls eingerichtet (mehrere durch Komma getrennt, z. B. eco_{stufe}, display_off)"
             repeat:
               for_each: "{{ (befehl_kuehlen_zusatz | string).split(',') | map('trim') | reject('eq', '') | list }}"
@@ -2655,16 +3216,16 @@ actions:
                             seconds: "{{ vorlauf_s | int }}"
                     - alias: "IR-Sender prüfen"
                       if:
-                        - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                        - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                           condition: "template"
-                          value_template: "{{ not is_state(klima_sender, 'on') }}"
+                          value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                       then:
                         - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                           action: "persistent_notification.create"
                           data:
                             notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                             title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                            message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                            message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                         - alias: "Im Logbuch festhalten"
                           action: "logbook.log"
                           data:
@@ -2675,12 +3236,44 @@ actions:
                           stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                           error: true
                     - alias: "Zusatzbefehl mit Stufe senden"
-                      action: "remote.send_command"
-                      target:
-                        entity_id: "{{ klima_sender }}"
-                      data:
-                        device: "{{ ir_geraet }}"
-                        command: "{{ repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
+                      if:
+                        - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                          condition: "template"
+                          value_template: "{{ direkt }}"
+                      then:
+                        - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                          variables:
+                            kg_modus: "{{ (repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[0] }}"
+                            kg_temperatur: "{%- set t = (repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                        - alias: "Betriebsart des Klimageräts setzen"
+                          action: "climate.set_hvac_mode"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            hvac_mode: "{{ kg_modus }}"
+                        - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                          if:
+                            - alias: "Temperatur im Befehl enthalten"
+                              condition: "template"
+                              value_template: "{{ kg_temperatur | float > 0 }}"
+                          then:
+                            - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                              delay:
+                                seconds: 1
+                            - alias: "Zieltemperatur des Klimageräts setzen"
+                              action: "climate.set_temperature"
+                              target:
+                                entity_id: "{{ klima_sender }}"
+                              data:
+                                temperature: "{{ kg_temperatur | float }}"
+                      else:
+                        - alias: "IR-Befehl senden"
+                          action: "remote.send_command"
+                          target:
+                            entity_id: "{{ klima_sender }}"
+                          data:
+                            device: "{{ ir_geraet }}"
+                            command: "{{ repeat.item | replace('{stufe}', (stufe_jetzt | int) | string) | replace('{luefter}', luefter) }}"
           - alias: "Gesendete Stufe merken"
             action: "input_number.set_value"
             target:
@@ -2780,16 +3373,16 @@ actions:
                       seconds: "{{ vorlauf_s | int }}"
               - alias: "IR-Sender prüfen"
                 if:
-                  - alias: "IR-Sender nicht eingeschaltet oder nicht erreichbar"
+                  - alias: "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar"
                     condition: "template"
-                    value_template: "{{ not is_state(klima_sender, 'on') }}"
+                    value_template: "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}"
                 then:
                   - alias: "Dauerhafte Meldung: Klimabefehl nicht gesendet"
                     action: "persistent_notification.create"
                     data:
                       notification_id: "{{ 'hz_klima_ir_' ~ raum_schluessel }}"
                       title: "Klima {{ raum_name }}: IR-Befehl nicht gesendet"
-                      message: "Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
+                      message: "{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert."
                   - alias: "Im Logbuch festhalten"
                     action: "logbook.log"
                     data:
@@ -2800,12 +3393,44 @@ actions:
                     stop: "IR-Senden fehlgeschlagen: Sender nicht erreichbar"
                     error: true
               - alias: "Klimaanlage per IR ausschalten"
-                action: "remote.send_command"
-                target:
-                  entity_id: "{{ klima_sender }}"
-                data:
-                  device: "{{ ir_geraet }}"
-                  command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
+                if:
+                  - alias: "Klimagerät (climate) statt IR-Sender gewählt"
+                    condition: "template"
+                    value_template: "{{ direkt }}"
+                then:
+                  - alias: "Betriebsart und Temperatur aus dem Befehl lesen"
+                    variables:
+                      kg_modus: "{{ (befehl_aus | replace('{luefter}', luefter)).split('_')[0] }}"
+                      kg_temperatur: "{%- set t = (befehl_aus | replace('{luefter}', luefter)).split('_')[-1] | float(0) -%}{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}"
+                  - alias: "Betriebsart des Klimageräts setzen"
+                    action: "climate.set_hvac_mode"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      hvac_mode: "{{ kg_modus }}"
+                  - alias: "Zieltemperatur nur beim Kühlen oder Heizen"
+                    if:
+                      - alias: "Temperatur im Befehl enthalten"
+                        condition: "template"
+                        value_template: "{{ kg_temperatur | float > 0 }}"
+                    then:
+                      - alias: "1 s warten, bis das Klimagerät die Betriebsart übernommen hat"
+                        delay:
+                          seconds: 1
+                      - alias: "Zieltemperatur des Klimageräts setzen"
+                        action: "climate.set_temperature"
+                        target:
+                          entity_id: "{{ klima_sender }}"
+                        data:
+                          temperature: "{{ kg_temperatur | float }}"
+                else:
+                  - alias: "IR-Befehl senden"
+                    action: "remote.send_command"
+                    target:
+                      entity_id: "{{ klima_sender }}"
+                    data:
+                      device: "{{ ir_geraet }}"
+                      command: "{{ befehl_aus | replace('{luefter}', luefter) }}"
       - alias: "Rückmeldung: Klimaanlage läuft auch nach der Wiederholung weiter – melden"
         conditions:
           - alias: "Fehler Aus"

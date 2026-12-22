@@ -31,6 +31,7 @@ from .assistent import raumassistent as ra
 from .assistent import altsteuerung as al
 from .assistent import irerkennung as ie
 from .assistent import altuebernahme as au
+from . import geraetetausch as gt
 from .verbindung import mit_verbindung
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,6 +65,31 @@ def _ent(domain, klasse=None, mehrfach=False):
 _JA = sel.BooleanSelector()
 _ZEIT = sel.TimeSelector()
 _TEXT = sel.TextSelector()
+
+
+# Klimagerät (climate) statt IR-Sender: Befehlsnamen enthalten Betriebsart und Temperatur, die Blueprints setzen sie direkt am Gerät
+KLIMAGERAET = {"ir_geraet": "klimageraet", "befehl_kuehlen": "cool_{stufe}", "befehl_zusatz": "", "befehl_aus": "off", "luefter": "",
+               "befehl_heizen": "heat_{stufe}", "befehl_heizen_aus": "off"}
+HEIZMODI = {"heat", "auto", "heat_cool"}
+
+
+def ist_klimageraet(entity_id):
+    return str(entity_id or "").startswith("climate.")
+
+
+def modi(hass, entity_id):
+    """Betriebsarten eines climate-Geräts als Texte; leer, wenn es keine meldet (z. B. gerade nicht erreichbar)."""
+    st = hass.states.get(entity_id)
+    return {str(getattr(m, "value", m)) for m in ((st.attributes.get("hvac_modes") if st else None) or [])}
+
+
+def nicht_bereit(hass, sender):
+    """Warum der IR-Sender bzw. das Klimagerät gerade nichts annimmt (Text für die Meldung) – leer, wenn alles in Ordnung ist."""
+    st = hass.states.get(sender) if sender else None
+    if st is None:
+        return "nicht vorhanden"
+    bereit = st.state not in ("unknown", "unavailable") if ist_klimageraet(sender) else st.state == "on"
+    return "" if bereit else st.state
 
 
 async def gespeicherte_befehle(hass, entity_id):
@@ -196,9 +222,6 @@ def _plattform(hass, eid):
     return reg.platform if reg else None
 
 
-_VENTIL = ("ventil", "valve", "offnungsgrad", "öffnungsgrad")
-
-
 def ventile_zu_trvs(hass, trvs):
     """Ventilöffnungs-Sensoren derselben Geräte wie die Heizkörperthermostate. → (aktive, deaktivierte) Entitäten."""
     reg = er.async_get(hass)
@@ -207,8 +230,7 @@ def ventile_zu_trvs(hass, trvs):
         e = reg.async_get(trv)
         if e and e.device_id:
             for x in er.async_entries_for_device(reg, e.device_id, include_disabled_entities=True):
-                name = f"{x.entity_id} {x.original_name or ''} {x.name or ''}".lower()
-                if x.domain == "sensor" and any(w in name for w in _VENTIL):
+                if gt.ist_ventil(gt.info(hass, x)):  # nur Öffnung in %, keine Spannungswerte („Valve opening limit voltage“)
                     (aus if x.disabled_by else aktiv).append(x.entity_id)
         else:  # ohne Gerät: übliche Namensmuster
             objekt = trv.split(".", 1)[1]
@@ -262,40 +284,59 @@ async def _bt_modell(hass, eintrag, eid, vorher):
         return (dev.model_id or dev.model) if dev and (dev.model_id or dev.model) else vorher
 
 
-async def bt_geraet_tauschen(hass, bt, alt, neu):
-    """Tauscht ein Gerät auch in den Einstellungen des Better Thermostat (Fühler, Heizkörperthermostate) und lädt es neu.
-
-    Heizkörperthermostate werden nur getauscht, wenn das neue zur selben Geräte-Integration gehört (z. B. Homematic IP → Homematic IP):
-    Dann bleiben Kalibrierung und Ventilsteuerung gültig. Bei einer anderen Integration richtet Better Thermostat diese neu ein –
-    dann bleibt es unverändert und der Hinweis sagt das. Rückgabe: (geändert, Hinweis oder None)."""
+def bt_heizkoerper(hass, bt):
+    """Heizkörperthermostate dieses Better Thermostat: {entity_id: gespeicherter Eintrag}"""
     eintrag = bt_eintrag(hass, bt)
-    if eintrag is None or alt == bt:
+    return {t["trv"]: t for t in (_bt_optionen(eintrag).get("thermostat") or []) if isinstance(t, dict) and isinstance(t.get("trv"), str)} if eintrag else {}
+
+
+async def bt_geraet_tauschen(hass, bt, paare):
+    """Tauscht Geräte auch in den Einstellungen des Better Thermostat (Fühler, Heizkörperthermostate). paare = {alt: neu oder None = entfernen}.
+
+    Gleiche Geräte-Integration (z. B. Homematic IP → Homematic IP): Der Eintrag wird direkt ersetzt, Kalibrierung und Ventilsteuerung
+    bleiben. Andere Bauart (z. B. Homematic IP → Zigbee): Der Tausch läuft über den Einstellungsdialog von Better Thermostat, der Anbindung und
+    Kalibrierung für die neue Bauart selbst bestimmt. Nimmt er den Wechsel nicht an, bleibt der Eintrag und der Hinweis sagt das.
+    Rückgabe: (geändert, Hinweis oder None)."""
+    eintrag = bt_eintrag(hass, bt)
+    paare = {x: y for x, y in paare.items() if x != bt}
+    if eintrag is None or not paare:
         return False, None
+    hinweis = None
+    trvs = bt_heizkoerper(hass, bt)
+    fremd = {x: y for x, y in paare.items() if y and x in trvs and _plattform(hass, y) != (trvs[x].get("integration") or _plattform(hass, x))}
+    if fremd:
+        try:
+            await gt.bt_dialog(hass, eintrag, paare)
+            return True, None
+        except Exception as ex:  # noqa: BLE001 – andere BT-Version oder ungeeignetes Gerät
+            _LOGGER.warning("Better Thermostat %s: Tausch %s über den Einstellungsdialog nicht möglich: %s", eintrag.title, fremd, ex)
+            x, y = next(iter(fremd.items()))
+            hinweis = (f"Im Better Thermostat ist {x} nicht getauscht: {y} gehört zu einer anderen Geräte-Integration "
+                       f"({_plattform(hass, y) or 'unbekannt'} statt {trvs[x].get('integration') or _plattform(hass, x) or 'unbekannt'}) und Better Thermostat "
+                       f"hat den Wechsel nicht angenommen ({ex}). Bitte dort unter „Konfigurieren“ das Heizkörperthermostat tauschen.")
+            paare = {k: v for k, v in paare.items() if k not in fremd}
     teile = {"options": copy.deepcopy(dict(eintrag.options)), "data": copy.deepcopy(dict(eintrag.data))}
-    geaendert, hinweis, betroffen = False, None, set()
+    betroffen = set()
     for k in BT_FUEHLER:
         teil = "options" if k in teile["options"] else "data"
-        if k in teile[teil] and ra._ersetzen(teile[teil][k], alt, neu) != teile[teil][k]:  # noqa: SLF001
-            teile[teil][k] = ra._ersetzen(teile[teil][k], alt, neu)  # noqa: SLF001
-            geaendert = True
+        wert = teile[teil].get(k)
+        neu = [y for y in (paare.get(x, x) for x in wert) if y] if isinstance(wert, list) else (paare.get(wert, wert) if isinstance(wert, str) else wert)
+        if neu is None and wert and k == "temperature_sensor":  # ohne Raumfühler kann Better Thermostat nicht regeln
+            neu = wert
+            hinweis = hinweis or f"Im Better Thermostat bleibt {wert} als Raumfühler eingetragen – er ist dort erforderlich, bitte einen Ersatz wählen."
+        if neu != wert:
+            teile[teil][k] = neu
             betroffen.add(teil)
     teil = "options" if "thermostat" in teile["options"] else "data"
     for i, t in enumerate(teile[teil].get("thermostat") or []):
-        if not (isinstance(t, dict) and t.get("trv") == alt):
-            continue
-        p_alt, p_neu = t.get("integration") or _plattform(hass, alt), _plattform(hass, neu)
-        if p_neu and p_neu == p_alt:
+        if isinstance(t, dict) and paare.get(t.get("trv")):
+            neu = paare[t["trv"]]
             teile[teil]["thermostat"][i] = dict(t, trv=neu, model=await _bt_modell(hass, eintrag, neu, t.get("model")))
-            geaendert = True
             betroffen.add(teil)
-        else:
-            hinweis = (f"Im Better Thermostat ist {alt} nicht getauscht: {neu} gehört zu einer anderen Geräte-Integration "
-                       f"({p_neu or 'unbekannt'} statt {p_alt or 'unbekannt'}). Better Thermostat richtet dafür Kalibrierung und Ventilsteuerung "
-                       "neu ein – bitte dort unter „Konfigurieren“ das Heizkörperthermostat tauschen.")
-    if geaendert:
+    if betroffen:
         hass.config_entries.async_update_entry(eintrag, **{t: teile[t] for t in betroffen})
         await hass.config_entries.async_reload(eintrag.entry_id)
-    return geaendert, hinweis
+    return bool(betroffen), hinweis
 
 
 def fenster_ziel(a, entitaeten):
@@ -308,7 +349,7 @@ def fenster_ziel(a, entitaeten):
 
 
 # Seiten mit dem Schalter „Zurück zum vorherigen Schritt“ (Anlern-Seiten haben eigene Knöpfe und senden Befehle – dorthin geht es nicht zurück)
-ZURUECK_SCHRITTE = {"funktionen", "profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_schalter", "pv", "altsteuerung",
+ZURUECK_SCHRITTE = {"funktionen", "profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_geraet", "klima_schalter", "pv", "altsteuerung",
                     "alte_karten", "dashboard", "ansicht", "platz", "position", "bestaetigen", "lernen_auswahl", "aendern_bestaetigen"}
 
 
@@ -471,6 +512,8 @@ class Schritte:
         a = self.a
         if not a.get("pv"):
             return False
+        if ist_klimageraet(a.get("klima_sender")):  # nichts angelernt, nichts zu prüfen: Betriebsart und Temperatur werden direkt gesetzt
+            return True
         stufe, lf = str(int(a.get("pv_heizstufe", 24))), a.get("luefter") or ""
         noetig = {(a.get(k) or "").replace("{stufe}", stufe).replace("{luefter}", lf) for k in ("befehl_heizen", "befehl_heizen_aus")} - {""}
         return bool(noetig) and noetig <= getattr(self, "_bestaetigt", set())
@@ -675,7 +718,7 @@ class Raumschritte(Schritte):
             vol.Required("zieltermin", default=a.get("zieltermin", False)): _JA,
             vol.Required("klima", default=a.get("klima", False)): _JA,
             vol.Required("klima_art", default=a.get("klima_art", "ir")): _wahl([
-                ("ir", "Klimaanlage über IR-Sender (z. B. Broadlink): Stufen, Manuell, PV-Heizen möglich"),
+                ("ir", "Klimaanlage über IR-Sender (z. B. Broadlink) oder als Klimagerät in Home Assistant (z. B. WLAN): Stufen, Manuell, PV-Heizen möglich"),
                 ("schalter", "Klimaanlage an einer Schaltsteckdose: nur ein/aus (z. B. mobiles Klimagerät)")]),
             vol.Required("pv", default=a.get("pv", False)): _JA})
         if not anpassen:
@@ -914,17 +957,22 @@ class Raumschritte(Schritte):
         a = self.a
         if user_input is not None:
             sender = user_input.get("klima_sender") or ""
-            zustand = self.hass.states.get(sender)
+            meldung = nicht_bereit(self.hass, sender)
             if not sender:
-                fehler["base"] = "pflichtfeld"
-            elif zustand is None or zustand.state != "on":
+                fehler["base"], meldung = "pflichtfeld", ""
+            elif meldung:
                 fehler["base"] = "sender_nicht_bereit"
-                meldung = "nicht vorhanden" if zustand is None else zustand.state
+            elif sender == a.get("bt"):
+                fehler["base"] = "klimageraet_ist_thermostat"
+            elif ist_klimageraet(sender) and "cool" not in modi(self.hass, sender):
+                fehler["base"] = "klimageraet_kuehlt_nicht"
             else:
                 if a.get("klima_sender") and sender != a["klima_sender"]:  # anderer Sender: Befehle neu erkennen statt alte Angaben zu übernehmen
                     for k in self.IR_SCHLUESSEL:
                         a.pop(k, None)
                 a["klima_sender"] = sender
+                if ist_klimageraet(sender):
+                    return await self.async_step_klima_geraet()
                 return await self.async_step_klima()
         vorschlag, grund = a.get("klima_sender") or "", ""
         if not vorschlag:
@@ -934,8 +982,35 @@ class Raumschritte(Schritte):
                 if vorschlag:
                     grund = f"Vorgeschlagen ist `{vorschlag}`, weil die bisherige Klimasteuerung dieses Raums über ihn sendet."
         return self.async_show_form(step_id="klima_sender", errors=fehler, data_schema=vol.Schema({
-            vol.Optional("klima_sender", **({"default": vorschlag} if vorschlag else {})): _ent("remote")}),
+            vol.Optional("klima_sender", **({"default": vorschlag} if vorschlag else {})): _ent(["remote", "climate"])}),
             description_placeholders={"raum": a["raum_name"], "grund": grund, "fehler": meldung})
+
+    @mit_zurueck
+    async def async_step_klima_geraet(self, user_input=None):
+        """Klimagerät (climate), z. B. über WLAN: kein Anlernen, nur der Temperaturbereich zum Kühlen."""
+        a = self.a
+        st = self.hass.states.get(a["klima_sender"])
+        attr = st.attributes if st else {}
+
+        def grenze(k, standard):
+            try:
+                return int(min(30, max(16, float(attr.get(k, standard)))))
+            except (TypeError, ValueError):
+                return standard
+        fehler = {}
+        if user_input is not None:
+            if user_input["stufe_min"] > user_input["stufe_max"]:
+                fehler["base"] = "stufen"
+            else:
+                a.update(KLIMAGERAET, stufe_min=int(user_input["stufe_min"]), stufe_max=int(user_input["stufe_max"]))
+                for k in ("klima_steckdose", "klima_leistung"):
+                    a.setdefault(k, "")
+                a.setdefault("laeuft_ab_w", 15)
+                return await self._weiter()
+        return self.async_show_form(step_id="klima_geraet", errors=fehler, data_schema=vol.Schema({
+            vol.Required("stufe_min", default=a.get("stufe_min") or grenze("min_temp", 16)): _zahl(16, 30, 1, "°C"),
+            vol.Required("stufe_max", default=a.get("stufe_max") or min(26, grenze("max_temp", 26))): _zahl(16, 30, 1, "°C")}),
+            description_placeholders={"raum": a["raum_name"], "geraet": f"{st.name if st else a['klima_sender']} ({a['klima_sender']})"})
 
     @mit_zurueck
     async def async_step_klima(self, user_input=None):
@@ -1020,8 +1095,12 @@ class Raumschritte(Schritte):
     async def async_step_pv(self, user_input=None):
         a = self.a
         fehler, meldung = {}, ""
+        direkt = ist_klimageraet(a.get("klima_sender"))  # Klimagerät statt IR-Sender: keine Befehlsnamen, kein Anlernen
+        if user_input is not None and direkt:
+            user_input = dict(user_input, pv_sender=a["klima_sender"], heiz_anlernen="vorhanden",
+                              befehl_heizen=KLIMAGERAET["befehl_heizen"], befehl_heizen_aus=KLIMAGERAET["befehl_heizen_aus"])
         if user_input is not None:
-            zustand = self.hass.states.get(user_input.get("pv_sender") or "")
+            meldung = nicht_bereit(self.hass, user_input.get("pv_sender"))
             pflicht = ["pv_sender", "pv_trvs", "soc", "netz", "akku_leistung", "pv_leistung", "verbrauch"] + ([] if a["raumfuehler"] else ["pv_raumfuehler"])
             if any(not user_input.get(k) for k in pflicht):
                 fehler["base"] = "pflichtfeld"
@@ -1029,9 +1108,12 @@ class Raumschritte(Schritte):
                 fehler["base"] = "stufen"
             elif "{stufe}" in user_input["befehl_heizen"] and not user_input["heiz_stufe_min"] <= user_input["pv_heizstufe"] <= user_input["heiz_stufe_max"]:
                 fehler["base"] = "heizstufe_bereich"
-            elif zustand is None or zustand.state != "on":
+            elif meldung:
                 fehler["base"] = "sender_nicht_bereit"
-                meldung = "nicht vorhanden" if zustand is None else zustand.state
+            elif direkt and "heat" not in modi(self.hass, a["klima_sender"]):
+                fehler["base"] = "klimageraet_heizt_nicht"
+            if fehler.get("base") != "sender_nicht_bereit":
+                meldung = ""
         if user_input is not None and not fehler:
             # der Broadlink der Klimaanlage: gilt für Klimaautomatik und PV-Heizen gemeinsam (eine Zuordnung je Raum)
             a.update(klima_sender=user_input["pv_sender"], befehl_heizen=user_input["befehl_heizen"].strip(), befehl_heizen_aus=user_input["befehl_heizen_aus"].strip(),
@@ -1054,7 +1136,8 @@ class Raumschritte(Schritte):
                     if not ueb_pv.get(k) and anderer.get(k):
                         ueb_pv[k] = anderer[k]
                         ueb_pv.setdefault("quelle", {}).setdefault("energie_raum", anderer.get("raum_name", ""))
-        bt_trvs = [e for e in bt_geraete(self.hass, a.get("bt")) if e.startswith("climate.")]
+        mit_bt = bt_eintrag(self.hass, a.get("bt")) is not None
+        bt_trvs = [e for e in bt_geraete(self.hass, a.get("bt")) if e.startswith("climate.")] if mit_bt else [a["bt"]]  # ohne BT: das Raumthermostat selbst
         # Ventilsensoren der vorgeschlagenen Heizkörperthermostate und Zeitstempel-Attribut des Ladestand-Sensors
         ventile_aus = []
         if not ueb_pv.get("pv_ventile"):
@@ -1081,12 +1164,13 @@ class Raumschritte(Schritte):
                 f"Geräte aus {quelle['pv']}" if quelle.get("pv") else "",
                 f"Energiesensoren aus {quelle['energie']}" if quelle.get("energie") else "",
                 f"Energiesensoren wie im Raum „{quelle['energie_raum']}“" if quelle.get("energie_raum") and not quelle.get("energie") else "",
-                "Heizkörperthermostate aus dem Better Thermostat" if not ueb_pv.get("pv_trvs") and bt_trvs else "") if x) + " – bitte nur prüfen.")
+                ("Heizkörperthermostate aus dem Better Thermostat" if mit_bt else "das Thermostat des Raums als Heizkörperthermostat")
+                if not ueb_pv.get("pv_trvs") and bt_trvs else "") if x) + " – bitte nur prüfen.")
         if ventile_aus:
             uebernahme += ("\n\n⚠ Ventilöffnungs-Sensor vorhanden, aber in Home Assistant deaktiviert: " + ", ".join(f"`{x}`" for x in ventile_aus)
                            + ". Zum Verwenden erst aktivieren (Einstellungen → Geräte & Dienste → Entitäten), dann ist er hier auswählbar. Das Feld ist optional.")
         # Heizbefehle: bisherige Eingabe, sonst aus alter Steuerung / Sender erkannt (z. B. heizen_{stufe}, heizen_24_off), Stufen 22–28
-        if a.get("klima_sender"):
+        if a.get("klima_sender") and not direkt:
             await self._ir_erkennen(a["klima_sender"])
 
         def iv(k, standard):
@@ -1095,7 +1179,9 @@ class Raumschritte(Schritte):
                         heiz_stufe_min=iv("heiz_stufe_min", ie.HEIZ_STUFEN[0]), heiz_stufe_max=iv("heiz_stufe_max", ie.HEIZ_STUFEN[1]),
                         pv_heizstufe=iv("pv_heizstufe", 24), ir_geraet=a.get("ir_geraet") or "klima")
         vorhanden, fehlend = self._ir_stand(heizbefehle(vorschau)) if a.get("ir_geraet") else (None, None)
-        if vorhanden is None:
+        if direkt:
+            heiz_stand = f"**Klimagerät `{a['klima_sender']}`:** Heizen und Aus werden direkt am Gerät gesetzt – es wird nichts angelernt."
+        elif vorhanden is None:
             heiz_stand = ""
         else:
             heiz_stand = (f"**Im Sender unter „{vorschau['ir_geraet']}“:** vorhanden {kurzliste(vorhanden) or 'keiner'}"
@@ -1111,6 +1197,8 @@ class Raumschritte(Schritte):
             vol.Required("heiz_anlernen", default="einzeln" if fehlend or vorhanden is None else "vorhanden"): _wahl([
                 ("einzeln", "Heizbefehle jetzt prüfen: fehlende anlernen, vorhandene testen (empfohlen)"),
                 ("vorhanden", "Alle Heizbefehle sind bereits angelernt – nichts senden, nichts anlernen")])}
+        if direkt:
+            felder = {k: v for k, v in felder.items() if str(k) in ("heiz_stufe_min", "heiz_stufe_max", "pv_heizstufe")}
         if not a["raumfuehler"]:
             felder[vol.Optional("pv_raumfuehler", **vg("pv_raumfuehler"))] = _ent("sensor", "temperature")
         felder.update({
@@ -1179,6 +1267,8 @@ class Einrichtung(Raumschritte, config_entries.ConfigFlow, domain=DOMAIN):
             if andere:
                 fehler["base"] = "bt_belegt"
                 belegt = ", ".join(andere)
+            elif modi(self.hass, user_input["bt"]) and not modi(self.hass, user_input["bt"]) & HEIZMODI:  # z. B. reines Klimagerät ohne Heizen
+                fehler["base"] = "thermostat_heizt_nicht"
         if user_input is not None and not fehler:
             bt_vorher = self.a.get("bt")
             self.a.update(raum_name=name, key=key, bt=user_input["bt"], raumfuehler=user_input.get("raumfuehler") or "",
@@ -1286,7 +1376,8 @@ class Einrichtung(Raumschritte, config_entries.ConfigFlow, domain=DOMAIN):
         if a.get("mindest") or a.get("zieltermin"):
             z.append(("termin", "Termine neu eintragen (die bisherigen werden verworfen)"))
         if a.get("klima"):
-            z.append(("klima", "Klimaanlage (Steckdose, Schwellen, Anwesenheit)" if a.get("klima_art") == "schalter" else "Klimaanlage und IR-Befehle"))
+            z.append(("klima", "Klimaanlage (Steckdose, Schwellen, Anwesenheit)" if a.get("klima_art") == "schalter" else
+                      "Klimagerät" if ist_klimageraet(a.get("klima_sender")) else "Klimaanlage und IR-Befehle"))
         if a.get("pv"):
             z.append(("pv", "PV-Überschussheizen"))
         if a.get("alt_geprueft"):
@@ -1370,7 +1461,7 @@ class Einrichtung(Raumschritte, config_entries.ConfigFlow, domain=DOMAIN):
         if plan["konflikte"]:
             hinweise.append("⚠ Diese Helfer existieren bereits – bitte abbrechen und einen anderen Raumnamen wählen: " + ", ".join(plan["konflikte"]))
         if fremd:
-            hinweise.append("⚠ Das Better Thermostat wird bereits von " + ", ".join(fremd) + " verwendet. Damit es keine zwei Sollwertschreiber gibt, "
+            hinweise.append("⚠ Das Thermostat wird bereits von " + ", ".join(fremd) + " verwendet. Damit es keine zwei Sollwertschreiber gibt, "
                             "wird die neue Automation im TESTBETRIEB angelegt (rechnet, sendet nichts). Umschalten im Abschnitt „Erweitert“ der Blueprint, "
                             "sobald Sie die alte Automation selbst deaktiviert haben.")
         if a.get("fenster_reaktion") == "bt" and a["fenster_modus"] != "ohne":
@@ -1417,7 +1508,7 @@ class Anpassung(Raumschritte, config_entries.OptionsFlow):
         self._a_alt = json.loads(json.dumps(a))
         self._ablauf, self.ziele = [], []
         status = self.config_entry.data.get("alt_status")
-        menue = (["funktionen", "geraet", "ir"] + (["steckdose"] if a.get("klima") and a.get("klima_art", "ir") == "ir" else [])
+        menue = (["funktionen", "standort", "geraet"] + ([] if ist_klimageraet(a.get("klima_sender")) else ["ir"]) + (["steckdose"] if a.get("klima") and a.get("klima_art", "ir") == "ir" else [])
                  + ["karte", "alte_karten"])
         if (self.config_entry.data.get("rueckbau") or {}).get("alt"):
             menue += {"neu_aktiv": ["alt_zurueck", "alt_loeschen"], "alt_aktiv": ["alt_neu"]}.get(status, [])
@@ -1540,6 +1631,8 @@ class Anpassung(Raumschritte, config_entries.OptionsFlow):
             inp, pv_inp = await mit_verbindung(self.hass, lesen)
         except Exception as ex:  # noqa: BLE001
             return self.async_abort(reason="vorschau_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
+        if ist_klimageraet(inp.get("klima_sender")):
+            return self.async_abort(reason="keine_klima_ir")
         if pv_inp.get("heizstufe"):
             self.a["pv_heizstufe"] = int(pv_inp["heizstufe"])
         self.a.update(klima_sender=inp["klima_sender"], ir_geraet=inp.get("ir_geraet", "klima"), befehl_kuehlen=inp.get("befehl_kuehlen", "power_{stufe}"),
@@ -1606,94 +1699,266 @@ class Anpassung(Raumschritte, config_entries.OptionsFlow):
             "anzahl": str(len(getattr(self, "_gelernt", []))),
             "freigabe": ("\n\nDie Heizbefehle des PV-Heizens wurden getestet und bestätigt – die IR-Prüffreigabe ist jetzt eingeschaltet." if gesetzt else "")})
 
+    async def async_step_standort(self, user_input=None):
+        """Heizen nach Standort einrichten, ändern oder ausschalten. Geändert wird nur die Heizungsautomation (und auf Wunsch die Anwesenheit
+        einer Klimaanlage an einer Schaltsteckdose) – Zeiten, Profile, übrige Einstellungen und Dashboard-Karten bleiben unverändert."""
+        a = self.a
+        key = a["key"]
+        steckdose = bool(a.get("klima")) and a.get("klima_art", "ir") == "schalter"
+        if user_input is not None:
+            personen = list(user_input.get("personen") or [])
+            neu = None if not personen else {
+                "personen": personen, "zonen": list(user_input.get("zonen") or []), "wartezeit": int(user_input.get("wartezeit", 30)),
+                "heimweg": int(user_input.get("heimweg", 120)), "klima": bool(user_input.get("klima")) and steckdose}
+            r_alt = self.config_entry.data.get("rueckbau") or {}
+            try:
+                erg = await mit_verbindung(self.hass, lambda ha: ra.standort_setzen(ha, a, neu, r_alt))
+            except Exception as ex:  # noqa: BLE001
+                _LOGGER.exception("Heizen nach Standort für %s nicht geändert", a["raum_name"])
+                return self.async_abort(reason="standort_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
+            daten = dict(self.config_entry.data)
+            daten["rueckbau"] = erg["rueckbau"]
+            daten["a"] = {**dict(daten["a"]), "standort": neu, "standort_klima_vorher": erg["klima_vorher"]}
+            self.hass.config_entries.async_update_entry(self.config_entry, data=daten)
+
+            def name(eid):
+                z = self.hass.states.get(eid)
+                return z.name if z else eid
+            if neu:
+                stand = (f"Eingeschaltet für {', '.join(name(x) for x in personen)}. Orte wie Arbeit oder Schule: "
+                         f"{', '.join(name(x) for x in neu['zonen']) or 'keine'}. Unterwegs: absenken nach {neu['wartezeit']} min, "
+                         f"Heimweg höchstens {neu['heimweg']} min." + (" Die Klimaanlage folgt dem Standort." if neu["klima"] else ""))
+            else:
+                stand = "Heizen nach Standort ist ausgeschaltet; seine Helfer wurden entfernt."
+            teile = [f"- {x}" for x in erg["geaendert"]] or ["- keine (war bereits so eingetragen)"]
+            if erg["angelegt"]:
+                teile.append("Neue Helfer: " + ", ".join(erg["angelegt"]))
+            if erg["geloescht"]:
+                teile.append("Entfernte Helfer: " + ", ".join(erg["geloescht"]))
+            return self.async_abort(reason="standort_fertig", description_placeholders={"stand": stand, "liste": "\n".join(teile)})
+
+        def lesen(ha):  # aktueller Stand steht in den Automationen (dort kann auch von Hand geändert worden sein)
+            rh = ha.rest("GET", f"/api/config/automation/config/hz_{key}_raumheizung")["use_blueprint"]["input"]
+            kl = ha.rest("GET", f"/api/config/automation/config/hz_{key}_klima")["use_blueprint"]["input"] if steckdose else {}
+            return rh, kl
+
+        try:
+            rh, kl = await mit_verbindung(self.hass, lesen)
+        except Exception as ex:  # noqa: BLE001
+            return self.async_abort(reason="vorschau_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
+        aktiv = bool(rh.get("standort_aktiv"))
+
+        def vorschlag(w):
+            return {"description": {"suggested_value": w}} if w else {}
+        felder = {
+            vol.Optional("personen", **vorschlag(rh.get("standort_personen") if aktiv else None)): _ent("person", mehrfach=True),
+            vol.Optional("zonen", **vorschlag(rh.get("standort_zonen") if aktiv else None)): _ent("zone", mehrfach=True),
+            vol.Required("wartezeit", default=int(rh.get("standort_wartezeit", 30))): _zahl(0, 240, 5, "min"),
+            vol.Required("heimweg", default=int(rh.get("standort_heimweg", 120))): _zahl(15, 480, 15, "min")}
+        if steckdose:
+            folgt = (not aktiv) or (bool(rh.get("standort_anwesend")) and kl.get("anwesenheit") == rh.get("standort_anwesend"))
+            felder[vol.Required("klima", default=folgt)] = _JA
+        return self.async_show_form(step_id="standort", data_schema=vol.Schema(felder), description_placeholders={
+            "raum": a["raum_name"], "stand": "eingeschaltet" if aktiv else "ausgeschaltet"})
+
     async def async_step_funktionen(self, user_input=None):
         self._modus = "anpassen"
         return await super().async_step_funktionen(user_input)
 
     async def async_step_geraet(self, user_input=None):
-        """Gerät austauschen: altes Gerät wählen (alle Geräte, die die Automationen dieses Raums verwenden)."""
-        ids = list((self.config_entry.data.get("rueckbau") or {}).get("automationen") or [])
+        """Gerät austauschen: altes Gerät wählen (alle Geräte, die die Automationen dieses Raums und sein Better Thermostat verwenden)."""
         if user_input is not None and user_input.get("alt") in getattr(self, "_geraete", {}):
             self._geraet_alt = user_input["alt"]
             return await self.async_step_geraet_neu()
         try:
-            self._geraete = await mit_verbindung(self.hass, lambda ha: ra.geraete_im_raum(ha, ids))
+            self._verwendung = await self._verwendung_lesen()
         except Exception as ex:  # noqa: BLE001
             return self.async_abort(reason="vorschau_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
-        for eid in bt_geraete(self.hass, self.a.get("bt")):
-            self._geraete.setdefault(eid, []).append("Better Thermostat")
+        self._geraete = self._verwendung[self.config_entry.entry_id]
 
         def text(eid):
             z = self.hass.states.get(eid)
-            return f"{z.name if z else eid} ({eid}) – in: {', '.join(self._geraete[eid])}"
+            mit = gt.geschwister(self.hass, eid, self._alle_verwendeten())
+            return (f"{z.name if z else eid} ({eid}) – in: {', '.join(self._geraete[eid])}"
+                    + (f" – zusammen mit: {', '.join(self._kurzname(x) for x in mit)}" if mit else ""))
         reihen = sorted(self._geraete, key=lambda e: (e.split(".")[0], text(e)))
         return self.async_show_form(step_id="geraet", data_schema=vol.Schema({vol.Required("alt"): _wahl([(e, text(e)) for e in reihen])}),
                                     description_placeholders={"raum": self.a["raum_name"]})
 
-    async def _andere_raeume_mit(self, alt):
-        """Andere Räume dieser Integration, deren Automationen oder Better Thermostat dieses Gerät ebenfalls verwenden (z. B. Energiesensoren, Außenfühler)."""
-        andere = [e for e in self.hass.config_entries.async_entries(DOMAIN) if e.entry_id != self.config_entry.entry_id]
+    async def _verwendung_lesen(self):
+        """Welche Geräte verwendet welcher Raum dieser Integration (Automationen und Better Thermostat)? → {entry_id: {entity_id: [Einsatzorte]}}"""
+        raeume = self.hass.config_entries.async_entries(DOMAIN)
+        eigener = self.config_entry.entry_id
 
-        def finden(ha):
-            return [e for e in andere if alt in ra.geraete_im_raum(ha, list((e.data.get("rueckbau") or {}).get("automationen") or []))]
-        try:
-            treffer = await mit_verbindung(self.hass, finden)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Andere Räume mit %s nicht feststellbar", alt)
-            treffer = []
-        treffer += [e for e in andere if e not in treffer and alt in bt_geraete(self.hass, (e.data.get("a") or {}).get("bt"))]
-        return treffer
+        def lesen(ha):
+            out = {}
+            for e in raeume:
+                try:
+                    out[e.entry_id] = ra.geraete_im_raum(ha, list((e.data.get("rueckbau") or {}).get("automationen") or []))
+                except Exception:  # noqa: BLE001
+                    if e.entry_id == eigener:
+                        raise
+                    _LOGGER.exception("Geräte des Raums %s nicht feststellbar", e.title)
+                    out[e.entry_id] = {}
+            return out
+        out = await mit_verbindung(self.hass, lesen)
+        for e in raeume:
+            for eid in bt_geraete(self.hass, (e.data.get("a") or {}).get("bt")):
+                out[e.entry_id].setdefault(eid, []).append("Better Thermostat")
+        return out
 
-    async def _geraet_in_raum_tauschen(self, eintrag, alt, neu):
-        """Ersetzt das Gerät in einem Raum: Blueprint-Eingaben seiner Automationen, sein Better Thermostat und die gespeicherten Raumdaten."""
-        ids = list((eintrag.data.get("rueckbau") or {}).get("automationen") or [])
-        geaendert = list(await mit_verbindung(self.hass, lambda ha: ra.geraet_tauschen(ha, ids, alt, neu)))
-        a_raum = eintrag.data.get("a") or {}
-        bt_hinweis = None
-        try:
-            bt_geaendert, bt_hinweis = await bt_geraet_tauschen(self.hass, a_raum.get("bt"), alt, neu)
-        except Exception as ex:  # noqa: BLE001
-            _LOGGER.exception("Gerät %s im Better Thermostat nicht getauscht", alt)
-            bt_geaendert, bt_hinweis = False, f"Im Better Thermostat nicht getauscht: {ex}"
-        if bt_geaendert:
-            geaendert.append(f"Better Thermostat ({a_raum.get('bt')})")
-        daten = dict(eintrag.data)
-        daten["a"] = ra.a_tauschen(dict(daten["a"]), alt, neu)
-        bf = dict(daten.get("bt_fenster") or {})
-        if bf.get("bt") == alt and bf.get("neu"):  # neues Better Thermostat bekommt denselben Fenstersensor
-            await bt_fenster_setzen(self.hass, neu, bf["neu"])
-            daten["bt_fenster"] = dict(bf, bt=neu)
-        self.hass.config_entries.async_update_entry(eintrag, data=daten)
-        return geaendert, bt_hinweis
+    def _alle_verwendeten(self):
+        return {eid for raum in self._verwendung.values() for eid in raum}
+
+    def _kurzname(self, eid):
+        e = er.async_get(self.hass).async_get(eid)
+        z = self.hass.states.get(eid)
+        return (e.name or e.original_name) if e and (e.name or e.original_name) else (z.name if z else eid)
+
+    def _einsatzorte(self, eid):
+        """Alle Einsatzorte einer Entität, bei anderen Räumen mit Raumnamen."""
+        out = []
+        for e in self.hass.config_entries.async_entries(DOMAIN):
+            orte = self._verwendung.get(e.entry_id, {}).get(eid) or []
+            out += orte if e.entry_id == self.config_entry.entry_id else [o if e.title in o else f"{e.title}: {o}" for o in orte]
+        return ", ".join(out)
+
+    def _pv_heizkoerper(self, eintrag):
+        """Heizkörperthermostate, die PV-Heizen in diesem Raum schließt (leer ohne PV-Heizen)."""
+        a = eintrag.data.get("a") or {}
+        return a.get("pv_trvs") if a.get("pv") else []
+
+    def _tausch_fehler(self, alt, neu):
+        """Offensichtlich unpassende Auswahl abfangen, bevor etwas geändert wird."""
+        if neu == alt:
+            return "geraet_gleich"
+        for e in self.hass.config_entries.async_entries(DOMAIN):
+            if alt in bt_heizkoerper(self.hass, (e.data.get("a") or {}).get("bt")):
+                if bt_eintrag(self.hass, neu) is not None:
+                    return "geraet_ist_bt"
+                if any(isinstance(t, dict) and t.get("trv") == neu for b in self.hass.config_entries.async_entries("better_thermostat")
+                       for t in _bt_optionen(b).get("thermostat") or []):
+                    return "geraet_belegt"
+        return None
 
     async def async_step_geraet_neu(self, user_input=None):
         alt = self._geraet_alt
-        domain = alt.split(".")[0]
-        if not hasattr(self, "_andere_mit_geraet") or getattr(self, "_andere_fuer", None) != alt:
-            self._andere_mit_geraet, self._andere_fuer = await self._andere_raeume_mit(alt), alt
-        if user_input is not None and user_input.get("neu"):
-            neu = user_input["neu"]
-            try:
-                geaendert, bt_hinweis = await self._geraet_in_raum_tauschen(self.config_entry, alt, neu)
-                if user_input.get("alle_raeume", True):
-                    for e in self._andere_mit_geraet:
-                        g, h = await self._geraet_in_raum_tauschen(e, alt, neu)
-                        geaendert += [f"{e.title}: {x}" for x in g]
-                        bt_hinweis = bt_hinweis or (f"{e.title}: {h}" if h else None)
-            except Exception as ex:  # noqa: BLE001
-                return self.async_abort(reason="vorschau_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
-            return self.async_abort(reason="geraet_fertig", description_placeholders={
-                "alt": alt, "neu": neu, "liste": "\n".join(f"- {x}" for x in geaendert) or ("- nirgends" if bt_hinweis else "- keine (Gerät wird nicht mehr verwendet)"),
-                "hinweis": f"\n\n⚠ {bt_hinweis}" if bt_hinweis else ""})
+        mit = gt.geschwister(self.hass, alt, self._alle_verwendeten())
+        eigener = self.config_entry.entry_id
+        andere = [e for e in self.hass.config_entries.async_entries(DOMAIN) if e.entry_id != eigener and {alt, *mit} & set(self._verwendung.get(e.entry_id, {}))]
+        fehler = None
+        if user_input is not None:
+            neu = user_input.get("neu")
+            fehler = "pflichtfeld" if not neu else self._tausch_fehler(alt, neu)
+            if not fehler:
+                self._geraet_neu = neu
+                self._paare = {alt: neu}
+                self._andere_raeume = andere if user_input.get("alle_raeume", True) else []
+                funde = gt.zuordnen(self.hass, alt, neu, mit) if user_input.get("zugehoerige", True) else []
+                self._paare.update({f.alt: f.neu for f in funde if f.neu})
+                self._aktivieren = [f.neu for f in funde if f.neu and f.aktivieren]
+                self._ventil_dazu = None
+                ventil = gt.neuer_ventilsensor(self.hass, alt, neu) if user_input.get("zugehoerige", True) else None
+                if ventil and any(alt in (self._pv_heizkoerper(e) or []) for e in [self.config_entry, *self._andere_raeume]):
+                    self._ventil_dazu = (alt, ventil[0])
+                    self._aktivieren += [ventil[0]] if ventil[1] else []
+                self._offen = [f for f in funde if not f.neu][:6]
+                if self._offen:
+                    return await self.async_step_geraet_zugehoerig()
+                return await self._geraet_ausfuehren()
         z = self.hass.states.get(alt)
-        felder = {vol.Optional("neu"): _ent(domain)}
-        if self._andere_mit_geraet:
+        felder = {vol.Optional("neu"): _ent(alt.split(".")[0])}
+        if mit or any(alt in (self._pv_heizkoerper(e) or []) for e in self.hass.config_entries.async_entries(DOMAIN)):  # PV-Heizen: ggf. neuer Ventilsensor
+            felder[vol.Required("zugehoerige", default=True)] = _JA
+        if andere:
             felder[vol.Required("alle_raeume", default=True)] = _JA
-        andere = ", ".join(e.title for e in self._andere_mit_geraet)
-        return self.async_show_form(step_id="geraet_neu", errors={"base": "pflichtfeld"} if user_input is not None else {},
-                                    data_schema=vol.Schema(felder),
-                                    description_placeholders={"alt": f"{z.name if z else alt} ({alt})", "verwendet": ", ".join(self._geraete.get(alt, [])),
-                                                              "andere": (f"\n\n**Auch verwendet in:** {andere}" if andere else "")})
+        return self.async_show_form(step_id="geraet_neu", errors={"base": fehler} if fehler else {}, data_schema=vol.Schema(felder), description_placeholders={
+            "alt": f"{z.name if z else alt} ({alt})", "verwendet": ", ".join(self._geraete.get(alt, [])),
+            "zugehoerig": ("\n\n**Vom selben Gerät werden außerdem verwendet** (automatisch mitgetauscht):\n"
+                           + "\n".join(f"- {self._kurzname(x)} (`{x}`) – in: {self._einsatzorte(x)}" for x in mit)) if mit else "",
+            "andere": f"\n\n**Auch verwendet in:** {', '.join(e.title for e in andere)}" if andere else ""})
+
+    async def async_step_geraet_zugehoerig(self, user_input=None):
+        """Nur wenn am neuen Gerät etwas nicht eindeutig zu finden ist: Ersatz selbst wählen oder den Eintrag entfernen."""
+        if user_input is not None:
+            for i, f in enumerate(self._offen, 1):
+                neu = user_input.get(f"zu_{i}")
+                if neu != f.alt:
+                    self._paare[f.alt] = neu or None
+            return await self._geraet_ausfuehren()
+        ohne_geraet = er.async_get(self.hass).async_get(self._geraet_neu)
+        behalten = not (ohne_geraet and ohne_geraet.device_id)  # z. B. ein Mittelwert-Helfer als neuer Fühler: der Rest des alten Geräts darf bleiben
+        felder = {}
+        for i, f in enumerate(self._offen, 1):
+            vorschlag = {"description": {"suggested_value": f.alt}} if behalten else {}
+            felder[vol.Optional(f"zu_{i}", **vorschlag)] = _ent(f.alt.split(".")[0])
+        return self.async_show_form(step_id="geraet_zugehoerig", data_schema=vol.Schema(felder), description_placeholders={
+            "neu": self._geraet_neu, "liste": "\n".join(f"{i}. **{f.anzeige}** (`{f.alt}`) – in: {self._einsatzorte(f.alt)} – {f.grund}"
+                                                        for i, f in enumerate(self._offen, 1))})
+
+    async def _geraet_in_raum_tauschen(self, eintrag, paare):
+        """Ersetzt die Geräte in einem Raum: Blueprint-Eingaben seiner Automationen, sein Better Thermostat und die gespeicherten Raumdaten."""
+        ids = list((eintrag.data.get("rueckbau") or {}).get("automationen") or [])
+        geaendert, geblieben = await mit_verbindung(self.hass, lambda ha: ra.geraet_tauschen(ha, ids, paare, self._ventil_dazu))
+        hinweise = [f"{x} ist in den Automationen erforderlich und wurde nicht entfernt – bitte einen Ersatz wählen." for x in geblieben]
+        self._geblieben = {*getattr(self, "_geblieben", ()), *geblieben}
+        a_raum = eintrag.data.get("a") or {}
+        try:
+            bt_geaendert, bt_hinweis = await bt_geraet_tauschen(self.hass, a_raum.get("bt"), paare)
+        except Exception as ex:  # noqa: BLE001
+            _LOGGER.exception("Geräte %s im Better Thermostat nicht getauscht", list(paare))
+            bt_geaendert, bt_hinweis = False, f"Im Better Thermostat nicht getauscht: {ex}"
+        if bt_hinweis:
+            hinweise.append(bt_hinweis)
+        if bt_geaendert:
+            geaendert.append(f"Better Thermostat ({a_raum.get('bt')})")
+        daten = dict(eintrag.data)
+        daten["a"] = ra.a_tauschen(dict(daten["a"]), paare, self._ventil_dazu)
+        bf = dict(daten.get("bt_fenster") or {})
+        if paare.get(bf.get("bt")) and bf.get("neu"):  # neues Better Thermostat bekommt denselben Fenstersensor
+            await bt_fenster_setzen(self.hass, paare[bf["bt"]], bf["neu"])
+            daten["bt_fenster"] = dict(bf, bt=paare[bf["bt"]])
+        self.hass.config_entries.async_update_entry(eintrag, data=daten)
+        return geaendert, hinweise
+
+    async def _geraet_ausfuehren(self):
+        alt, neu, paare = self._geraet_alt, self._geraet_neu, self._paare
+        try:
+            geaendert, hinweise = await self._geraet_in_raum_tauschen(self.config_entry, paare)
+        except Exception as ex:  # noqa: BLE001 – dieser Raum hat seinen vorigen Stand zurück
+            _LOGGER.exception("Gerät %s im Raum %s nicht getauscht", alt, self.config_entry.title)
+            return self.async_abort(reason="geraet_fehlgeschlagen", description_placeholders={"fehler": str(ex)})
+        for e in self._andere_raeume:
+            try:
+                g, h = await self._geraet_in_raum_tauschen(e, paare)
+            except Exception as ex:  # noqa: BLE001 – die übrigen Räume trotzdem fertig machen und melden
+                _LOGGER.exception("Gerät %s im Raum %s nicht getauscht", alt, e.title)
+                g, h = [], [f"nicht getauscht: {ex}"]
+            geaendert += [f"{e.title}: {x}" for x in g]
+            hinweise += [f"{e.title}: {x}" for x in h]
+        gt.aktivieren(self.hass, self._aktivieren)
+        if alt.startswith("remote."):
+            hinweise.append("Die angelernten IR-Befehle liegen im alten Sender – bitte „Konfigurieren → IR-Befehle der Klimaanlage (neu) anlernen“ öffnen.")
+        eigene = {i for e in self.hass.config_entries.async_entries(DOMAIN) for i in (e.data.get("rueckbau") or {}).get("automationen") or []}
+        try:
+            woanders = gt.automationen_mit(self.hass, list(paare), eigene) + await mit_verbindung(self.hass, lambda ha: gt.dashboards_mit(ha, list(paare)))
+        except Exception:  # noqa: BLE001 – nur ein Hinweis
+            _LOGGER.exception("Weitere Verwendungen von %s nicht feststellbar", list(paare))
+            woanders = []
+        text = "".join(f"\n\n⚠ {h}" for h in dict.fromkeys(hinweise))
+        if self._aktivieren:
+            text += (f"\n\nℹ️ In Home Assistant deaktiviert und jetzt eingeschaltet: {', '.join(self._aktivieren)}. Werte kommen in etwa einer Minute – Home Assistant "
+                     "lädt dafür die Integration des Geräts neu, deren Geräte sind dabei kurz nicht verfügbar.")
+        if woanders:
+            text += ("\n\nℹ️ Außerhalb dieser Integration steht noch das alte Gerät (nicht geändert):\n" + "\n".join(f"- {w}" for w in woanders[:12])
+                     + (f"\n- … und {len(woanders) - 12} weitere" if len(woanders) > 12 else ""))
+        weitere = "".join(f"\n- {x} → {y}" if y else f"\n- {x} entfernt (am neuen Gerät nicht vorhanden)" for x, y in paare.items()
+                          if x != alt and x not in self._geblieben)
+        if self._ventil_dazu:
+            weitere += f"\n- {self._ventil_dazu[1]} in PV-Heizen ergänzt (das alte Gerät hatte keinen Ventilsensor)"
+        return self.async_abort(reason="geraet_fertig", description_placeholders={
+            "alt": alt, "neu": neu, "weitere": f"\n\n**Zugehörig mitgetauscht:**{weitere}" if weitere else "",
+            "liste": "\n".join(f"- {x}" for x in geaendert) or ("- nirgends" if hinweise else "- keine (Gerät wird nicht mehr verwendet)"), "hinweis": text})
 
     async def async_step_alte_karten(self, user_input=None):
         daten = dict(self.config_entry.data)

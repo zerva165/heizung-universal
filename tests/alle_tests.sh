@@ -43,8 +43,11 @@ echo "9) Gesamttest im Simulator (Zeitplan, Vorheizen, Fenster, Boost, Prioritä
 tail -1 tests/gesamttest_ausgabe.txt | sed 's/^/   /'
 echo "9b) IR-Befehlserkennung (alte Steuerung, Broadlink-Speicher)"; python3 -I tests/irerkennung_test.py | tail -1
 echo "9c) Übernahme aus der alten Steuerung (Heizprogramme, Funktionen, PV-Geräte)"; python3 -I tests/altuebernahme_test.py | tail -1
+echo "9d) Gerätetausch in den Automationen (Ersetzen, Entfernen, Rückbau bei Fehler)"; python3 tests/tausch_test.py | tail -1
 echo "10) Installationspaket bauen und Integration übersetzen"
 python3 -I tools/paket_bauen.py | sed 's/^/   /'
 python3 -I -m py_compile custom_components/heizung_universal/*.py custom_components/heizung_universal/assistent/*.py && echo "   Python-Syntax der Integration: OK"
 echo "Abnahme in einer echten lokalen Home-Assistant-Instanz (dauert ca. 6 Minuten, braucht ein venv mit homeassistant):"
 echo "   zsh tests/ha_instanz/lauf.sh <venv> <leerer Arbeitsordner>"
+echo "Gerätetausch mit dem echten Better Thermostat (ca. 1 Minute, Port 8125, kann gleichzeitig laufen):"
+echo "   zsh tests/ha_instanz/tausch/lauf.sh <venv> <leerer Arbeitsordner> <Ordner von Better Thermostat 2.0.1>"

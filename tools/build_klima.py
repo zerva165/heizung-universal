@@ -20,11 +20,13 @@ def inputs():
         "geraete": {"name": "Raum und Klimaanlage", "icon": "mdi:air-conditioner", "input": {
             "raum_name": {"name": "Raumname", "default": "Raum", "selector": {"text": {}}},
             "raum_schluessel": {"name": "Raumkennung", "default": "raum", "description": "Wie in der Raumheizungssteuerung, z. B. `wohnzimmer`.", "selector": {"text": {}}},
-            "klima_sender": {"name": "IR-Sender der Klimaanlage", "description": "Remote-Entität (z. B. Broadlink), die die gelernten Klimabefehle sendet.",
-                             "selector": sel_entity("remote")},
+            "klima_sender": {"name": "Klimaanlage: IR-Sender oder Klimagerät", "description": (
+                "IR-Sender (remote, z. B. Broadlink), der die gelernten Befehle sendet – oder das Klimagerät selbst (climate), wenn es in Home Assistant "
+                "eingebunden ist (z. B. über WLAN). Beim Klimagerät lauten die Befehle `cool_{stufe}`, `heat_{stufe}` und `off`; angelernt wird nichts."),
+                             "selector": sel_entity(["remote", "climate"])},
             "ir_geraet": {"name": "Gerätename der gelernten Befehle", "default": "klima",
                           "description": "Der beim Anlernen verwendete Gerätename (Parameter „device“ von remote.send_command).", "selector": {"text": {}}},
-            "raumfuehler": {"name": "Raumtemperatur", "description": "Externer Raumfühler oder das Better Thermostat des Raums.",
+            "raumfuehler": {"name": "Raumtemperatur", "description": "Externer Raumfühler oder das Thermostat des Raums.",
                             "selector": {"entity": {"filter": [{"domain": ["sensor"], "device_class": ["temperature"]}, {"domain": ["climate"]}]}}},
             "aussentemperatur": {"name": "Außentemperatur", "selector": sel_entity("sensor", device_class="temperature")},
             "fensterkontakte": {"name": "Fensterkontakte für die Klimaanlage", "default": [],
@@ -157,6 +159,7 @@ def variablen():
                   "and pv_freigabe is string and pv_freigabe != '' }}")
     v["ir_cfg_text"] = ("{{ ('v=1|s=' ~ klima_sender ~ '|g=' ~ ir_geraet ~ '|h=' ~ (befehl_heizen | replace('{luefter}', luefter)) "
                         "~ '|ha=' ~ (befehl_heizen_aus | replace('{luefter}', luefter)))[:255] }}")
+    v["direkt"] = DIREKT
     v["normal_ids"] = ["raumtemperatur", "aussentemperatur", "modus", "zieltemperatur", "klima_aktiv", "heizprofil"]
     return v
 
@@ -165,8 +168,15 @@ def trigger():
     return [
         {"alias": "Nach dem Start von Home Assistant: vorherigen Klimazustand sicher wiederherstellen", "trigger": "homeassistant", "event": "start", "id": "ha_start"},
         {"alias": "Nach dem Neuladen der Automationen: IR-Konfiguration veröffentlichen", "trigger": "event", "event_type": "automation_reloaded", "id": "reload"},
-        {"alias": "Raumtemperatur geändert", "trigger": "state", "entity_id": Inp("raumfuehler"), "id": "raumtemperatur"},
-        {"alias": "Außentemperatur geändert", "trigger": "state", "entity_id": Inp("aussentemperatur"), "id": "aussentemperatur"},
+        # Raumtemperatur: Fühler-Wert oder current_temperature des Better Thermostat – nicht jede andere Attributänderung (Auslöser-Prüfung 26.11.2026)
+        {"alias": "Raumtemperatur geändert (Raumfühler)", "trigger": "state", "entity_id": Inp("raumfuehler"), "to": None, "id": "raumtemperatur"},
+        {"alias": "Raumtemperatur geändert (Thermostat)", "trigger": "state", "entity_id": Inp("raumfuehler"), "attribute": "current_temperature",
+         "id": "raumtemperatur"},
+        # Außentemperatur zählt nur für „Kühlen erst ab“: nur beim Überschreiten dieser Schwelle
+        {"alias": "Außentemperatur steigt über „Kühlen erst ab“", "trigger": "numeric_state", "entity_id": Inp("aussentemperatur"), "above": Inp("aussen_min"),
+         "id": "aussentemperatur"},
+        {"alias": "Außentemperatur fällt unter „Kühlen erst ab“", "trigger": "numeric_state", "entity_id": Inp("aussentemperatur"), "below": Inp("aussen_min"),
+         "id": "aussentemperatur"},
         {"alias": "Klima-Modus geändert", "trigger": "state", "entity_id": Inp("klima_modus"), "id": "modus"},
         {"alias": "Automatik-Zieltemperatur geändert", "trigger": "state", "entity_id": Inp("zieltemperatur"), "id": "zieltemperatur"},
         {"alias": "Manuelle Stufe gewählt", "trigger": "state", "entity_id": Inp("manuelle_stufe"), "to": None, "id": "manuell"},
@@ -215,25 +225,48 @@ def strom_sichern():
         {"alias": "Klimaanlage nach dem Einschalten hochfahren lassen", "delay": {"seconds": "{{ vorlauf_s | int }}"}}]}
 
 
-def ir_roh(alias, befehl_tpl):
-    return {"alias": alias, "action": "remote.send_command", "target": {"entity_id": "{{ klima_sender }}"},
-            "data": {"device": "{{ ir_geraet }}", "command": befehl_tpl}}
+# Klimagerät (climate) statt IR-Sender: Der Befehlsname enthält Betriebsart und Temperatur, z. B. cool_20, heat_24, off.
+DIREKT = "{{ klima_sender is string and klima_sender.startswith('climate.') }}"
+
+
+def klima_befehl(alias, befehl_tpl):
+    """Ein Befehl an die Klimaanlage: über den IR-Sender – oder, wenn ein Klimagerät (climate) gewählt ist, Betriebsart und Temperatur direkt."""
+    return {"alias": alias, "if": [c("Klimagerät (climate) statt IR-Sender gewählt", "{{ direkt }}")], "then": [
+        {"alias": "Betriebsart und Temperatur aus dem Befehl lesen", "variables": {
+            "kg_modus": "{{ (" + _innen(befehl_tpl) + ").split('_')[0] }}",
+            "kg_temperatur": ("{%- set t = (" + _innen(befehl_tpl) + ").split('_')[-1] | float(0) -%}"
+                              "{{ [[t, state_attr(klima_sender, 'min_temp') | float(t)] | max, state_attr(klima_sender, 'max_temp') | float(t)] | min if t > 0 else 0 }}")}},
+        {"alias": "Betriebsart des Klimageräts setzen", "action": "climate.set_hvac_mode", "target": {"entity_id": "{{ klima_sender }}"},
+         "data": {"hvac_mode": "{{ kg_modus }}"}},
+        {"alias": "Zieltemperatur nur beim Kühlen oder Heizen", "if": [c("Temperatur im Befehl enthalten", "{{ kg_temperatur | float > 0 }}")], "then": [
+            {"alias": "1 s warten, bis das Klimagerät die Betriebsart übernommen hat", "delay": {"seconds": 1}},
+            {"alias": "Zieltemperatur des Klimageräts setzen", "action": "climate.set_temperature", "target": {"entity_id": "{{ klima_sender }}"},
+             "data": {"temperature": "{{ kg_temperatur | float }}"}}]}],
+        "else": [{"alias": "IR-Befehl senden", "action": "remote.send_command", "target": {"entity_id": "{{ klima_sender }}"},
+                  "data": {"device": "{{ ir_geraet }}", "command": befehl_tpl}}]}
+
+
+def _innen(tpl):
+    """„{{ ausdruck }}“ → „ausdruck“ (zum Einsetzen in einen größeren Ausdruck)"""
+    return tpl.strip().removeprefix("{{").removesuffix("}}").strip()
 
 
 def ir_senden(alias, befehl_tpl):
     """Sendet nur, wenn der IR-Sender eingeschaltet und erreichbar ist. Sonst: Meldung und Abbruch – kein vorgetäuschter Erfolg."""
     return {"alias": alias + " (nur bei erreichbarem IR-Sender)", "sequence": [
         strom_sichern(),
-        {"alias": "IR-Sender prüfen", "if": [c("IR-Sender nicht eingeschaltet oder nicht erreichbar", "{{ not is_state(klima_sender, 'on') }}")],
+        {"alias": "IR-Sender prüfen", "if": [c(
+            "IR-Sender nicht eingeschaltet bzw. Klimagerät nicht erreichbar",
+            "{{ states(klima_sender) in ['unknown', 'unavailable'] if direkt else not is_state(klima_sender, 'on') }}")],
          "then": [
              {"alias": "Dauerhafte Meldung: Klimabefehl nicht gesendet", "action": "persistent_notification.create", "data": {
                  "notification_id": "{{ 'hz_klima_ir_' ~ raum_schluessel }}", "title": "Klima {{ raum_name }}: IR-Befehl nicht gesendet",
-                 "message": ("Der IR-Sender {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). "
+                 "message": ("{{ 'Das Klimagerät' if direkt else 'Der IR-Sender' }} {{ klima_sender }} ist nicht erreichbar oder ausgeschaltet (Zustand: {{ states(klima_sender) }}). "
                              "Der Klimabefehl wurde NICHT gesendet; der Zustand der Klimaanlage wurde nicht verändert.")}},
              {"alias": "Im Logbuch festhalten", "action": "logbook.log", "data": {
                  "name": "{{ raum_name }} Klima", "message": "IR-Sender nicht erreichbar – Befehl nicht gesendet.", "entity_id": "{{ klima_aktiv }}"}},
              {"alias": "Lauf mit Fehler beenden", "stop": "IR-Senden fehlgeschlagen: Sender nicht erreichbar", "error": True}]},
-        ir_roh(alias, befehl_tpl)]}
+        klima_befehl(alias, befehl_tpl)]}
 
 
 def stufe_senden(stufe_tpl):
@@ -438,7 +471,7 @@ def aktionen():
         {"alias": "Letzte Stufe zurücksetzen", "action": "input_number.set_value", "target": {"entity_id": "{{ letzte_stufe }}"}, "data": {"value": 0}}]})
     zweige.append({"alias": "PV-Notrückgabe: PV-Automation ausgefallen, Klimaanlage sicher ausschalten", "conditions": [c("PV-Notfall", "{{ entscheidung == 'pv_rueckgabe' }}")],
                    "sequence": [
-        ir_roh("Klimaanlage per IR ausschalten", "{{ befehl_aus | replace('{luefter}', luefter) }}") | {"continue_on_error": True},
+        klima_befehl("Klimaanlage ausschalten", "{{ befehl_aus | replace('{luefter}', luefter) }}") | {"continue_on_error": True},
         {"alias": "PV-Heizbefehl zurücknehmen", "action": "input_boolean.turn_off", "target": {"entity_id": "{{ [pv_heizbefehl, pv_auftrag] + pv_verantwortung }}"}},
         {"alias": "PV-Heizfreigabe ausschalten (muss bewusst wieder eingeschaltet werden)", "action": "input_boolean.turn_off", "target": {"entity_id": "{{ pv_heizfreigabe }}"}},
         {"alias": "PV-Status aktualisieren", "if": [c("PV-Status-Helfer vorhanden", "{{ pv_status is string and pv_status != '' }}")],
@@ -503,7 +536,7 @@ def blueprint():
     return {
         "blueprint": {
             "name": "Klimaautomatik (Raum)",
-            "description": "Paketversion 1.6.0 · " + (
+            "description": "Paketversion 1.11.0 · " + (
                 "Optionale Ergänzung zur „Universellen Raumheizungssteuerung“ für Räume mit Klimaanlage (IR-Steuerung, z. B. Broadlink). "
                 "Betriebsarten Aus, Automatik Kühlen (Hysterese und Stufentabelle) und Manuell Kühlen. Kühlen nur, wenn die Raumheizung in "
                 "einem freigegebenen Profil steht (Standard Sommer/Aus), alle Fenster zu sind und es draußen warm genug ist. Fensterpause mit "
@@ -517,7 +550,12 @@ def blueprint():
         },
         "mode": "queued", "max": 10, "max_exceeded": "warning", "trace": {"stored_traces": 20},
         "trigger_variables": {"pruef_ein_tv": Inp("pruef_ein_min"), "pruef_aus_tv": Inp("pruef_aus_min")},
-        "variables": variablen(), "triggers": trigger(), "conditions": [], "actions": aktionen(),
+        "variables": variablen(), "triggers": trigger(), "conditions": [
+            # Bausteine 1.9.0 (Datenbankschonung 04.12.2026): Die Minutenprüfung kann nur dann eine Notrückgabe auslösen, wenn PV gerade einen
+            # Heizbefehl oder offenen IR-Auftrag hält – sonst endet sie ohnehin mit „Nichts zu tun“ und startet gar nicht erst.
+            {"alias": "PV-Notrückgabeprüfung nur, solange PV einen Heizbefehl oder IR-Auftrag hält", "condition": "template",
+             "value_template": "{{ trigger.id != 'pv_pruefung' or (pv_ok and (is_state(pv_heizbefehl, 'on') or is_state(pv_auftrag, 'on'))) }}"}],
+        "actions": aktionen(),
     }
 
 

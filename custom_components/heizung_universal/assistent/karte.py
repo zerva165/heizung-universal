@@ -48,7 +48,7 @@ const offen = m.f === 'offen' || bt?.attributes?.window_open === true;
 const heizt = m.a === 'heating';
 return `<ha-icon icon="${offen ? 'mdi:window-open-variant' : heizt ? 'mdi:fire' : 'mdi:radiator'}" style="width:30px;height:30px;color:${offen ? '#ffb4a8' : heizt ? '#ffb15c' : '#ffcb88'}"></ha-icon>`;""", st)
     info = _js(r"""
-const status = !raw ? 'Status fehlt' : !btOk ? 'Thermostat nicht verfügbar' : m.a === 'heating' ? 'Heizt' : (bt.state === 'off' || m.a === 'off') ? 'Pause' : m.a === 'idle' ? 'Leerlauf' : '–';
+const status = !raw ? 'Status fehlt' : !btOk ? 'Thermostat nicht verfügbar' : m.a === 'heating' ? 'Heizt' : (bt.state === 'off' || m.a === 'off' || m.h === 'off') ? 'Pause' : m.a === 'idle' ? 'Leerlauf' : '–';
 return `<div class="kopf"><div class="name">__NAME__</div><div class="temp">${fmt(m.t)}</div><div class="sub">${esc(m.p || '–')} · ${status}${m.m === 'test' ? ' · Testbetrieb' : ''}</div></div>`;""".replace("__NAME__", h["raum_name"]), st)
     details = _js(r"""
 const row = (l, x) => `<div class="row"><span>${l}</span><strong>${x}</strong></div>`;
@@ -205,7 +205,7 @@ else if (sperre === 'hvac_off' && m.h === 'heat') warn = 'Thermostat aus';
     label = _js(lage + r"""
 const t = num(m.t) !== null ? m.t : bt?.attributes?.current_temperature;
 const a = m.a || bt?.attributes?.hvac_action;
-const status = a === 'heating' ? 'Heizt' : a === 'idle' ? 'Leerlauf' : (a === 'off' || bt?.state === 'off') ? 'Aus' : '–';
+const status = a === 'heating' ? 'Heizt' : a === 'idle' ? 'Leerlauf' : (a === 'off' || bt?.state === 'off' || m.h === 'off') ? 'Aus' : '–';
 const bz = '__BOOSTTIMER__';
 const boost = bz && states[bz]?.state === 'active';
 return `${num(t) === null ? '– °C' : fmt(t)} · ${esc(m.p || '–')} · ${esc(warn || (boost ? 'Boost' : status))}${m.m === 'test' ? ' · Test' : ''}`;""".replace("__BOOSTTIMER__", bz), st)

@@ -18,7 +18,7 @@ from texte_en import TEXTE as TEXTE_EN  # noqa: E402
 ZIEL = BASIS / "custom_components" / "heizung_universal"
 VERSION = json.loads((BASIS / "integration/heizung_universal/manifest.json").read_text(encoding="utf-8"))["version"]
 # Bereits veröffentlichte Fassungen: deren ZIP wird nie neu geschrieben
-VERSIONEN_FREIGEGEBEN = set()
+VERSIONEN_FREIGEGEBEN = {"1.0.0"}
 
 LERNEN = {
     "lernen_auswahl": {
@@ -64,23 +64,30 @@ KARTE = {
                  "data": {"position": "Position der Karte", "design": "Design der Karte"}},
 }
 FEHLER = {
+    "geraet_gleich": "Das ist dasselbe Gerät. Bitte das neue Gerät wählen.",
+    "geraet_ist_bt": "Das ist selbst ein Better Thermostat. Bitte das Heizkörperthermostat wählen, das am Heizkörper montiert ist.",
+    "geraet_belegt": "Dieses Heizkörperthermostat ist schon in einem Better Thermostat eingetragen. Bitte dort zuerst entfernen oder ein anderes wählen.",
     "kein_profil": "Bitte mindestens ein Heizprofil auswählen.",
     "pflichtfeld": "Bitte die erforderlichen Geräte bzw. Sensoren auswählen – oder unten „Zurück zum vorherigen Schritt“ wählen.",
     "pv_braucht_klima": "PV-Überschussheizen benötigt die Klimaautomatik dieses Raums.",
     "heizstufe_bereich": "Die Heizstufe beim PV-Heizen muss zwischen „Heizstufen von“ und „Heizstufen bis“ liegen.",
-    "pv_braucht_ir": "PV-Überschussheizen braucht eine Klimaanlage mit IR-Sender (eine Steckdose kann nicht auf Heizen umschalten).",
+    "pv_braucht_ir": "PV-Überschussheizen braucht eine Klimaanlage mit IR-Sender oder ein Klimagerät in Home Assistant (eine Steckdose kann nicht auf Heizen umschalten).",
+    "thermostat_heizt_nicht": "Dieses Gerät kennt keine Betriebsart zum Heizen. Bitte das Thermostat wählen, das die Heizung dieses Raums regelt.",
+    "klimageraet_ist_thermostat": "Das ist schon das Heizungsthermostat dieses Raums. Bitte das Klimagerät oder den IR-Sender der Klimaanlage wählen.",
+    "klimageraet_kuehlt_nicht": "Dieses Gerät kennt keine Betriebsart „Kühlen“. Bitte das Klimagerät oder den IR-Sender der Klimaanlage wählen.",
+    "klimageraet_heizt_nicht": "Dieses Klimagerät kann nicht heizen – PV-Überschussheizen ist damit nicht möglich. Bitte zurückgehen und PV-Überschussheizen ausschalten.",
     "zeit_gleich": "Beginn und Ende einer Heizzeit dürfen nicht gleich sein.",
     "absenk_hoeher": "Die Absenktemperatur darf nicht über der Solltemperatur liegen.",
     "kein_tag": "Bitte mindestens einen Wochentag wählen.",
     "zu_viele": "Für dieses Profil sind bereits alle Termine dieser Art belegt (höchstens 4, im Sommerprofil 2).",
     "stufen": "Die niedrigste Stufe darf nicht über der höchsten liegen.",
-    "sender_nicht_bereit": "Der IR-Sender ist nicht eingeschaltet oder nicht erreichbar (Zustand: {fehler}).",
+    "sender_nicht_bereit": "Der IR-Sender bzw. das Klimagerät ist nicht eingeschaltet oder nicht erreichbar (Zustand: {fehler}).",
     "senden_fehlgeschlagen": "Der Befehl konnte nicht gesendet werden: {fehler}",
     "lernen_fehlgeschlagen": "Anlernen fehlgeschlagen: {fehler}",
     "ueberschreiben": "Mindestens ein gewählter Befehl ist im Sender bereits vorhanden. Zum Ersetzen bitte das Häkchen setzen – oder den Befehl abwählen.",
     "nicht_bestaetigt": "Bitte das Anlegen bestätigen.",
     "kein_dashboard": "Bitte mindestens ein Dashboard auswählen.",
-    "bt_belegt": "Dieses Better Thermostat wird bereits vom Raum „{belegt}“ dieser Integration gesteuert. Bitte zuerst diesen Raum entfernen.",
+    "bt_belegt": "Dieses Thermostat wird bereits vom Raum „{belegt}“ dieser Integration gesteuert. Bitte zuerst diesen Raum entfernen.",
     "alt_pv_laeuft": "Nicht angelegt, es wurde nichts verändert: {fehler}",
     "anlegen_fehlgeschlagen": "Anlegen fehlgeschlagen – alles bereits Angelegte wurde wieder entfernt. Ursache: {fehler}",
 }
@@ -94,13 +101,16 @@ ABBRUCH = {
     "alte_karten_fertig": "Entfernt (Dashboards vorher gesichert):\n{liste}\n\nNicht entfernt: {fehler}",
     "keine_alten_karten": "In den Dashboards wurden keine Karten der alten Steuerung dieses Raums gefunden.",
     "keine_auswahl": "Keine Karte ausgewählt – nichts entfernt.",
-    "geraet_fertig": "{alt} wurde durch {neu} ersetzt in:\n{liste}{hinweis}",
+    "geraet_fertig": "{alt} wurde durch {neu} ersetzt.{weitere}\n\n**Angepasst in:**\n{liste}{hinweis}",
+    "geraet_fehlgeschlagen": "Das Gerät wurde nicht getauscht – die Automationen dieses Raums haben ihren vorigen Stand. Ursache: {fehler}",
     "keine_klima": "Für diesen Raum ist keine Klimaautomatik eingerichtet.",
     "ir_fertig": "IR-Anlernen beendet. Angelernte Befehle: {anzahl}.{freigabe}",
-    "keine_klima_ir": ("Für diesen Raum ist keine Klimaanlage über einen IR-Sender eingerichtet. Bei einer Klimaanlage an einer Schaltsteckdose ist die "
-                       "Steckdose schon das Stellglied (Automation „Klima <Raum>“)."),
+    "keine_klima_ir": ("Für diesen Raum ist keine Klimaanlage über einen IR-Sender eingerichtet. Ein Klimagerät in Home Assistant wird direkt gesteuert, da gibt es nichts anzulernen. Bei einer Klimaanlage an einer Schaltsteckdose ist die "
+                       "Steckdose schon das Stellglied (die Automation „Klima …“ dieses Raums, z. B. „Klima Wohnzimmer“)."),
     "steckdose_fertig": "{stand}\n\nGeänderte Automationen:\n{liste}",
     "steckdose_fehlgeschlagen": "Die Klima-Steckdose wurde nicht geändert: {fehler}",
+    "standort_fertig": "{stand}\n\nGeändert:\n{liste}",
+    "standort_fehlgeschlagen": "Heizen nach Standort wurde nicht geändert – der vorige Stand ist wiederhergestellt. Ursache: {fehler}",
     "karte_fertig": "Die Raumkarte wurde neu platziert (Anzahl Dashboards: {anzahl}).",
     "alt_zurueck_fertig": "Die alte Steuerung ist wieder eingeschaltet, die neue Steuerung dieses Raums ist angehalten. Meldungen: {fehler}",
     "alt_neu_fertig": "Die neue Steuerung ist wieder aktiv, die alte Steuerung ist erneut abgeschaltet und gekennzeichnet.",
@@ -114,10 +124,11 @@ TEXTE = {
                 "title": "Raum einrichten – Geräte",
                 "description": ("Richtet die Heizungssteuerung für einen Raum ein. Am Ende werden alle benötigten Helfer, Zeitpläne, Automationen "
                                 "(aus den drei Blueprints) und die Dashboard-Karte automatisch angelegt. Bestehende Automationen werden nicht verändert."),
-                "data": {"raum_name": "Raumname", "bt": "Better Thermostat des Raums", "raumfuehler": "Externer Raumtemperaturfühler (optional)",
+                "data": {"raum_name": "Raumname", "bt": "Thermostat des Raums", "raumfuehler": "Externer Raumtemperaturfühler (optional)",
                          "aussen": "Außentemperatur", "haus_aus": "Globaler Schalter „Heizung Aus“ (optional)"},
-                "data_description": {"bt": "Das Better Thermostat regelt weiterhin selbst die Heizkörperthermostate.",
-                                     "raumfuehler": "Leer lassen, um den Messwert des Better Thermostat zu verwenden."}},
+                "data_description": {"bt": ("Empfohlen: das Better Thermostat des Raums – es regelt weiterhin selbst die Heizkörperthermostate. Möglich ist jedes andere "
+                                            "Thermostat, das in Home Assistant heizen kann (Hersteller egal)."),
+                                     "raumfuehler": "Leer lassen, um den Messwert des Thermostats zu verwenden."}},
             "funktionen": {
                 "title": "Raum {raum} – Funktionen",
                 "description": "Alle Zusatzfunktionen sind vollständig enthalten und standardmäßig ausgeschaltet. Es werden nur die Helfer angelegt, die die gewählten Funktionen brauchen.",
@@ -160,12 +171,20 @@ TEXTE = {
                 "data": {"art": "Art", "profil": "Gilt im Heizprofil", "tage": "Wochentage", "zeit": "Uhrzeit, zu der die Temperatur erreicht sein soll",
                          "temp": "Temperatur", "weiterer": "Danach einen weiteren Termin eintragen"}},
             "klima_sender": {
-                "title": "Klimaanlage im Raum {raum} – IR-Sender",
-                "description": ("Wählen Sie den IR-Sender **dieses Raums** (z. B. den Broadlink im Wohnzimmer oder den im Schlafzimmer). PV-Überschussheizen "
-                                "verwendet automatisch denselben Sender.\n\n{grund}\n\nAuf der nächsten Seite liest die Integration aus, welche Befehle "
+                "title": "Klimaanlage im Raum {raum} – IR-Sender oder Klimagerät",
+                "description": ("Womit wird die Klimaanlage **dieses Raums** gesteuert?\n\n"
+                                "- **Klimagerät:** Die Klimaanlage ist selbst in Home Assistant eingebunden (z. B. über WLAN). Es wird nichts angelernt.\n"
+                                "- **IR-Sender:** z. B. der Broadlink im Wohnzimmer oder der im Schlafzimmer.\n\n"
+                                "PV-Überschussheizen verwendet automatisch dieselbe Auswahl.\n\n{grund}\n\nBeim IR-Sender: Auf der nächsten Seite liest die Integration aus, welche Befehle "
                                 "die bisherige Steuerung über diesen Sender verwendet hat und welche dort bereits angelernt sind, und füllt alles vor. "
                                 "Dabei wird nichts gesendet und nichts angelernt.\n\n{fehler}"),
-                "data": {"klima_sender": "IR-Sender (Remote-Entität)"}},
+                "data": {"klima_sender": "Klimagerät oder IR-Sender"}},
+            "klima_geraet": {
+                "title": "Klimagerät im Raum {raum}",
+                "description": ("**{geraet}** wird direkt gesteuert (Kühlen, Heizen, Aus und Temperatur) – ohne Fernbedienung und ohne Anlernen.\n\n"
+                                "In welchem Temperaturbereich darf es zum Kühlen eingestellt werden?"),
+                "data": {"stufe_min": "Niedrigste Kühltemperatur", "stufe_max": "Höchste Kühltemperatur"},
+                "data_description": {"stufe_min": "Vorausgefüllt mit dem, was das Klimagerät zulässt."}},
             "klima": {
                 "title": "Klimaanlage im Raum {raum} – IR-Befehle",
                 "description": ("IR-Sender `{sender}`. **Erkannt:**\n{erkennung}\n\n"
@@ -207,11 +226,11 @@ TEXTE = {
                 "title": "PV-Überschussheizen",
                 "description": ("Ablauf: Start bei Überschuss und vollem Speicher, Heizkörper schließen, Klimaanlage heizt, Wärmeprüfung, "
                                 "Pausen und Sicherheitsfreigabe. Alle Schwellen sind später in der Blueprint einstellbar.\n\n"
-                                "**Heizbefehle:** Sie werden über den Broadlink der Klimaanlage gesendet (Gerätename `{geraet}`). Mit {stufe} im Befehlsnamen "
+                                "**Heizbefehle** (nur bei einem IR-Sender): Sie werden über den IR-Sender der Klimaanlage gesendet (Gerätename `{geraet}`). Mit {stufe} im Befehlsnamen "
                                 "gibt es einen Befehl je Heizstufe, z. B. `heizen_22` … `heizen_28`; beim PV-Heizen wird die gewählte Heizstufe gesendet und lässt "
                                 "sich später ohne neues Anlernen wechseln. Mit „jetzt prüfen“ geht es direkt zum Anlernen der fehlenden Befehle an genau diesem "
-                                "Broadlink – jeder wird danach einmal testweise gesendet.\n\n{uebernahme}\n\n{heiz_stand}\n\n{fehler}"),
-                "data": {"pv_sender": "Broadlink der Klimaanlage (sendet auch die Heizbefehle)", "befehl_heizen": "Befehlsname Heizen",
+                                "Sender – jeder wird danach einmal testweise gesendet.\n\n{uebernahme}\n\n{heiz_stand}\n\n{fehler}"),
+                "data": {"pv_sender": "IR-Sender der Klimaanlage (sendet auch die Heizbefehle)", "befehl_heizen": "Befehlsname Heizen",
                          "heiz_stufe_min": "Heizstufen von", "heiz_stufe_max": "Heizstufen bis", "pv_heizstufe": "Heizstufe beim PV-Heizen",
                          "befehl_heizen_aus": "Befehlsname Heizen aus", "heiz_anlernen": "Heizbefehle",
                          "pv_raumfuehler": "Raumtemperaturfühler", "pv_trvs": "Heizkörperthermostate des Raums (werden vor dem PV-Heizen geschlossen)",
@@ -254,8 +273,9 @@ TEXTE = {
     "options": {
         "step": {
             "init": {"title": "Raum anpassen", "menu_options": {"funktionen": "Funktionen ändern (z. B. Boost, Fenster, Profile, Klima nachrüsten oder entfernen)",
-                                                     "geraet": "Gerät austauschen (z. B. defekter Fensterkontakt, Thermostat, Fühler, Broadlink)",
+                                                     "geraet": "Gerät austauschen (z. B. defekter Fensterkontakt, Thermostat, Fühler, Steckdose, Broadlink)",
                                                      "ir": "IR-Befehle der Klimaanlage (neu) anlernen und testen",
+                                                     "standort": "Heizen nach Standort einrichten, ändern oder ausschalten (absenken, wenn alle weg sind)",
                                                      "steckdose": "Klima-Steckdose einrichten oder ändern (dauerhaft an, Rückmeldung über die Leistung)",
                                                      "alte_karten": "Alte Dashboard-Karten dieses Raums entfernen", "karte": "Dashboard-Karte neu platzieren (ein oder mehrere Dashboards, Design wählbar)",
                                                      "alt_zurueck": "Alte Steuerung wieder einschalten (neue Steuerung anhalten)",
@@ -271,7 +291,7 @@ TEXTE = {
                         "data": {"bestaetigt": "Ja, neue Steuerung übernehmen"}},
             "alt_loeschen": {"title": "Alte Steuerung endgültig löschen",
                              "description": ("Diese Automationen und Skripte werden gelöscht:\n{liste}\n\nVorher wird alles als Datei gesichert "
-                                             "(`config/heizung_universal/<raum>/`). Home Assistant kann Gelöschtes nicht wiederherstellen.\n\n"
+                                             "(im Ordner dieses Raums unter `config/heizung_universal/`). Home Assistant kann Gelöschtes nicht wiederherstellen.\n\n"
                                              "**Helfer, die noch woanders verwendet werden** (nicht vorausgewählt):\n{verwendet}"),
                              "data": {"helfer": "Diese Helfer ebenfalls löschen", "bestaetigt": "Ja, endgültig löschen"}},
             **LERNEN, **KARTE,
@@ -282,7 +302,7 @@ TEXTE = {
 }
 
 # Konfigurieren → Funktionen ändern: dieselben Schritte wie bei der Einrichtung
-TEXTE["options"]["step"].update({k: TEXTE["config"]["step"][k] for k in ("profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_schalter", "pv")})
+TEXTE["options"]["step"].update({k: TEXTE["config"]["step"][k] for k in ("profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_geraet", "klima_schalter", "pv")})
 TEXTE["options"]["step"]["funktionen"] = dict(TEXTE["config"]["step"]["funktionen"], description=(
     "Neu gewählte Funktionen fragen danach nur ihre eigenen Angaben ab; abgewählte Funktionen werden mit ihren Helfern entfernt. "
     "Was Sie in den Automationen selbst geändert haben (Geräte, Zeiten, Temperaturen), bleibt erhalten. Die Raumkarten werden an ihrer Stelle erneuert. "
@@ -298,18 +318,42 @@ TEXTE["options"]["step"]["steckdose"] = {
     "data": {"klima_steckdose": "Steckdose der Klimaanlage", "klima_leistung": "Leistungsmessung der Klimaanlage", "laeuft_ab_w": "Klimaanlage gilt als laufend ab"},
     "data_description": {"klima_leistung": "Leer lassen: Es wird automatisch der Leistungssensor derselben Steckdose verwendet.",
                          "laeuft_ab_w": "Über dem Bereitschaftsverbrauch (meist 1–3 W) und unter der Leistung des Lüfters allein."}}
+TEXTE["options"]["step"]["standort"] = {
+    "title": "Heizen nach Standort – {raum}",
+    "description": ("Zurzeit **{stand}**. Sind alle gewählten Personen weg, gilt die **Absenktemperatur des aktiven Profils** statt der Solltemperatur "
+                    "(z. B. Komfort 22/17 °C → 17 °C). Kommt jemand heim, gilt sofort wieder der Heizplan.\n\n"
+                    "- **Unterwegs:** zählt erst nach der Wartezeit als weg – kurze Wege wie Einkaufen ändern nichts.\n"
+                    "- **Arbeit, Schule …** (Zonen unten): dort angekommen = sofort weg. Von dort losgefahren = **Heimweg**: sofort wieder nach Plan "
+                    "heizen; ist bis zur Höchstdauer niemand zuhause, wird wieder abgesenkt.\n"
+                    "- **Ohne Standort** (z. B. Handy aus): Es bleibt der letzte bekannte Stand der Person.\n\n"
+                    "Fenster, Boost, Außensperre und die Profile Aus und Sommer haben Vorrang. Geändert wird nur die Automation „Heizung {raum}“ – "
+                    "Zeiten, Profile und Dashboard-Karten bleiben unverändert. **Keine Person gewählt = ausschalten** (die zwei Helfer werden entfernt)."),
+    "data": {"personen": "Personen dieses Raums", "zonen": "Arbeit, Schule und ähnliche Orte", "wartezeit": "Unterwegs: absenken nach",
+             "heimweg": "Heimweg: höchstens", "klima": "Klimaanlage folgt dem Standort"},
+    "data_description": {"personen": "Bei mehreren Personen wird erst abgesenkt, wenn alle weg sind.",
+                         "zonen": "Alle Orte der gewählten Personen, z. B. Arbeit, Schule, Sportverein.",
+                         "klima": ("Die Klimaanlage an der Schaltsteckdose läuft nur, solange jemand zuhause oder auf dem Heimweg ist "
+                                   "(trägt den Helfer „Anwesend“ in der Klimaautomatik ein; ausschalten setzt den vorigen Eintrag zurück).")}}
 TEXTE["options"]["step"]["geraet"] = {"title": "{raum} – Gerät austauschen",
                                       "description": ("Welches Gerät soll ersetzt werden? Aufgeführt sind alle Geräte, die die Automationen dieses Raums "
                                                       "und sein Better Thermostat verwenden (Heizkörperthermostate, Fühler, Fensterkontakte, Steckdose, Broadlink …)."),
                                       "data": {"alt": "Altes Gerät"}}
-TEXTE["options"]["step"]["geraet_neu"] = {"title": "Neues Gerät",
-                                          "description": ("Ersetzt **{alt}** überall in diesem Raum (verwendet in: {verwendet}) – in den Automationen und, wenn es "
-                                                          "dort eingetragen ist, im Better Thermostat (Fühler und Heizkörperthermostate; Kalibrierung und Einstellungen "
-                                                          "bleiben). Ein Heizkörperthermostat einer anderen Geräte-Integration (z. B. Zigbee statt Homematic IP) tauscht "
-                                                          "Better Thermostat besser selbst – das wird dann gemeldet. Wird das Better Thermostat selbst getauscht, "
-                                                          "bekommt das neue denselben Fenstersensor.{andere}"),
-                                          "data": {"neu": "Neues Gerät", "alle_raeume": "Auch in allen anderen Räumen ersetzen, die dieses Gerät verwenden"},
-                                          "data_description": {"alle_raeume": "Zum Beispiel die Energiesensoren der PV-Anlage oder der Außenfühler, die jeder Raum verwendet."}}
+TEXTE["options"]["step"]["geraet_neu"] = {
+    "title": "Neues Gerät",
+    "description": ("Ersetzt **{alt}** (verwendet in: {verwendet}) überall: in Heizung, Klimaautomatik und PV-Heizen und, wenn es dort eingetragen ist, "
+                    "im Better Thermostat. Einstellungen und Zeiten bleiben. Bei einem Heizkörperthermostat anderer Bauart (z. B. Zigbee statt Homematic IP) "
+                    "bestimmt Better Thermostat die Kalibrierung dafür selbst. Wird das Better Thermostat selbst getauscht, bekommt das neue "
+                    "denselben Fenstersensor.{zugehoerig}{andere}"),
+    "data": {"neu": "Neues Gerät", "zugehoerige": "Zugehörige Sensoren desselben Geräts mittauschen",
+             "alle_raeume": "Auch in allen anderen Räumen ersetzen, die dieses Gerät verwenden"},
+    "data_description": {"zugehoerige": "Zum Beispiel Ventilsensor (PV-Heizen), Leistung der Steckdose (Klima, PV-Heizen), Luftfeuchte (Better Thermostat).",
+                         "alle_raeume": "Zum Beispiel die Energiesensoren der PV-Anlage oder der Außenfühler, die jeder Raum verwendet."}}
+TEXTE["options"]["step"]["geraet_zugehoerig"] = {
+    "title": "Zugehörige Sensoren",
+    "description": ("Für diese Sensoren des alten Geräts war am neuen Gerät (`{neu}`) kein eindeutiger Ersatz zu finden:\n\n{liste}\n\n"
+                    "Bitte den Ersatz wählen. **Leer lassen = Eintrag entfernen** – das ist richtig, wenn das neue Gerät keinen solchen Sensor hat: "
+                    "PV-Heizen prüft dann nur die Solltemperatur des Heizkörpers, die Klimaautomatik arbeitet ohne Rückmeldung über die Leistung."),
+    "data": {f"zu_{i}": f"Ersatz für Nr. {i}" for i in range(1, 7)}}
 TEXTE["options"]["step"]["aendern_bestaetigen"] = {
     "title": "Raum {raum} – Funktionen ändern",
     "description": ("{aenderungen}\n\nRaumkarten, die erneuert werden: {karten}\n\nVorher werden die Dashboards gesichert. Schlägt etwas fehl, "
@@ -320,7 +364,7 @@ TEXTE["options"]["step"]["aendern_bestaetigen"] = {
 ZURUECK_TEXT = "↩ Zurück zum vorherigen Schritt"
 ZURUECK_HILFE = "Einschalten und OK: Die vorherige Seite erscheint wieder mit Ihren Eingaben. Was auf dieser Seite eingegeben wurde, wird nicht übernommen."
 for bereich in ("config", "options"):
-    for schritt in ("funktionen", "profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_schalter", "pv", "altsteuerung", "alte_karten",
+    for schritt in ("funktionen", "profil", "fenster", "fenster_extern", "werte", "termin", "klima_sender", "klima", "klima_geraet", "klima_schalter", "pv", "altsteuerung", "alte_karten",
                     "dashboard", "ansicht", "platz", "position", "bestaetigen", "lernen_auswahl", "aendern_bestaetigen"):
         st = TEXTE[bereich]["step"].get(schritt)
         if st is None:
@@ -339,6 +383,15 @@ def uebersetzung_pruefen(de, en, pfad="TEXTE"):
         platz = re.compile(r"\{([a-z_0-9]+)\}")
         return [] if set(platz.findall(de)) == set(platz.findall(en)) else [f"{pfad}: Platzhalter {sorted(set(platz.findall(de)))} ≠ {sorted(set(platz.findall(en)))}"]
     return [f"{pfad}: unterschiedlicher Typ"]
+
+
+def pruefe_texte(wert, pfad="TEXTE"):
+    """Die Oberfläche liest Texte als ICU-Nachrichten: „<wort>“ gilt dort als HTML-Tag (Fehler UNCLOSED_TAG), deshalb keine spitzen Klammern vor Buchstaben."""
+    if isinstance(wert, dict):
+        for k, v in wert.items():
+            pruefe_texte(v, f"{pfad}.{k}")
+    elif isinstance(wert, str) and re.search(r"<\s*/?[A-Za-zÄÖÜäöü]", wert):
+        raise SystemExit(f"Text {pfad} enthält eine spitze Klammer vor einem Buchstaben (würde als HTML-Tag gelesen): {wert[:80]!r}")
 
 
 def main():
@@ -360,6 +413,8 @@ def main():
         shutil.copy2(BASIS / "assistent" / n, ZIEL / "assistent" / n)
     for f in (BASIS / "blueprints/automation/ha_heizung_universal").glob("*.yaml"):
         shutil.copy2(f, ZIEL / "assistent" / "blueprints" / f.name)
+    pruefe_texte(TEXTE)
+    pruefe_texte(TEXTE_EN, "TEXTE_EN")
     for sprache, texte in (("de", TEXTE), ("en", TEXTE_EN)):
         (ZIEL / "translations" / f"{sprache}.json").write_text(json.dumps(texte, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (BASIS / "paket").mkdir(exist_ok=True)

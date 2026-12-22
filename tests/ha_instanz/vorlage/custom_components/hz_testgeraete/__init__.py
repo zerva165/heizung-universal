@@ -52,6 +52,6 @@ async def async_setup(hass, config):
 
     hass.services.async_register(DOMAIN, "klima_taub", taub)
     hass.services.async_register(DOMAIN, "klima_laufen", laufen)
-    for plattform in ("remote", "switch", "sensor"):
+    for plattform in ("remote", "switch", "sensor", "climate"):
         hass.async_create_task(async_load_platform(hass, plattform, DOMAIN, {}, config))
     return True

@@ -311,8 +311,89 @@ def jetzt_aktiv_plan():
     return {d: [{"from": "00:00:00", "to": "24:00:00"}] for d in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")}
 
 
+def abschnitt_u(ha):
+    """Geräte anderer Bauart (nur öffentliche Fassung); auch einzeln aufrufbar."""
+    titel("U. Ohne Better Thermostat und ohne IR-Sender: Thermostat ohne „Aus“ (7–30 °C, ganze Grad) und WLAN-Klimagerät mit PV-Heizen")
+    ft, wk = "climate.fremd_thermostat", "climate.wlan_klima"
+    for e, w in (("t_aussen", 8), ("t_gast", 20), ("e_soc", 98), ("e_netz", 2500), ("e_akku", 0), ("e_pvl", 4000), ("e_last", 700)):
+        ha.dienst("input_number.set_value", entity_id=f"input_number.{e}", value=w)
+    ha.dienst("input_boolean.turn_off", entity_id="input_boolean.f_gast_1")
+    formulare = {}
+
+    def merke(name, antwort):
+        return lambda sch: formulare.setdefault(name, sch) and antwort(sch)
+
+    def vorgaben(sch):
+        return {f["name"]: f["default"] for f in sch["data_schema"] if "default" in f}
+    r = ha.ablauf({
+        "user": [geraete("Wintergarten") | {"bt": "climate.nur_kuehlen", "raumfuehler": "sensor.temperatur_gast"},
+                 geraete("Wintergarten") | {"bt": ft, "raumfuehler": "sensor.temperatur_gast"}],
+        "funktionen": funktionen(profile=["komfort"], zeitquelle="phasen", fenster_modus="eigen", klima=True, klima_art="ir", pv=True),
+        "profil": profil(21.5, 17, (ALLE, "00:00:00", "23:59:00")),
+        "fenster": {"fensterkontakte": ["binary_sensor.fenster_gast_1"], "fenster_ausnahmen": []},
+        "werte": {"frostschutz": 5, "aussensperre": 20},
+        "klima_sender": [{"klima_sender": ft}, {"klima_sender": wk}],
+        "klima_geraet": merke("klima_geraet", vorgaben),
+        "pv": merke("pv", lambda sch: vorgaben(sch) | {"soc": "sensor.energie_soc", "netz": "sensor.energie_netz", "akku_leistung": "sensor.energie_akku",
+                                                       "pv_leistung": "sensor.energie_pvl", "verbrauch": "sensor.energie_last"}),
+        "altsteuerung": vorgaben, "alte_karten": vorgaben, "bestaetigen": {"bestaetigt": True}})
+    pruefe(("user", {"base": "thermostat_heizt_nicht"}) in r["fehlerliste"] and ("klima_sender", {"base": "klimageraet_ist_thermostat"}) in r["fehlerliste"],
+           "Unpassende Geräte werden mit klarer Meldung abgelehnt (reines Kühlgerät als Thermostat, Thermostat als Klimaanlage)", str(r["fehlerliste"]))
+    pruefe(r["type"] == "create_entry" and "klima_geraet" in r["verlauf"] and not {"klima", "lernen_auswahl", "lernen", "lernen_test"} & set(r["verlauf"]),
+           "Raum „Wintergarten“ angelegt – ohne Better Thermostat, ohne IR-Befehle, ohne Anlernen", str(r.get("verlauf")))
+    pvf = vorgaben(formulare["pv"]) if "pv" in formulare else {}
+    kgf = vorgaben(formulare["klima_geraet"]) if "klima_geraet" in formulare else {}
+    pruefe(pvf.get("pv_trvs") == [ft] and "befehl_heizen" not in pvf and "pv_sender" not in [f["name"] for f in formulare["pv"]["data_schema"]] and kgf.get("stufe_min") == 18,
+           "Vorausgefüllt: Raumthermostat als Heizkörper, Kühltemperatur ab 18 °C laut Klimagerät; keine Felder für IR-Befehle", f"{pvf} {kgf}")
+    pruefe(ha.warte(lambda: ha.s(ft) == "heat" and ha.attr(ft, "temperature") == 22), "Thermostat: Betriebsart auto → heat, 21,5 °C auf ganze Grad gerundet (22 °C)",
+           f"{ha.s(ft)} {ha.attr(ft, 'temperature')}")
+    n = len(ha.attr(ft, "befehle") or [])
+    for w in (20.1, 20.2, 20.3):
+        ha.dienst("input_number.set_value", entity_id="input_number.t_gast", value=w)
+        time.sleep(1)
+    time.sleep(2)
+    pruefe(len(ha.attr(ft, "befehle") or []) == n, "Gerundeter Sollwert wird nicht immer wieder gesendet", str(ha.attr(ft, "befehle")))
+    ha.auto_aendern("hz_wintergarten_raumheizung", fenster_verzoegerung=0, fenster_nachlauf=0)
+    ha.dienst("input_boolean.turn_on", entity_id="input_boolean.f_gast_1")
+    pruefe(ha.warte(lambda: ha.attr(ft, "temperature") == 7) and ha.s(ft) == "heat", "Fenster offen: kein „Aus“ vorhanden → Mindesttemperatur 7 °C statt Fehler",
+           f"{ha.s(ft)} {ha.attr(ft, 'temperature')}")
+    ha.dienst("input_boolean.turn_off", entity_id="input_boolean.f_gast_1")
+    pruefe(ha.warte(lambda: ha.attr(ft, "temperature") == 22), "Fenster zu: wieder 22 °C", str(ha.attr(ft, "temperature")))
+    pruefe(ha.s("input_boolean.hz_wintergarten_pv_ir_geprueft") == "on", "Klimagerät: Prüffreigabe für PV-Heizen ist ohne Anlernen und Testen gesetzt")
+    ha.auto_aendern("hz_wintergarten_pv", start_bestaetigung=1, max_energie_alter=1800)
+    for e, w in (("e_soc", 97), ("e_netz", 2600), ("e_akku", 10), ("e_pvl", 4100), ("e_last", 710)):  # andere Werte: Sensoren melden sich neu
+        ha.dienst("input_number.set_value", entity_id=f"input_number.{e}", value=w)
+    ha.dienst("input_boolean.turn_on", entity_id="input_boolean.hz_wintergarten_pv_heizfreigabe")
+    pruefe(ha.warte(lambda: ha.s(wk) == "heat" and ha.attr(wk, "temperature") == 24, 180) and ha.attr(ft, "temperature") == 7,
+           "PV-Heizen: Thermostat auf 7 °C (geschlossen), danach heizt das WLAN-Klimagerät mit 24 °C",
+           f"{ha.s(wk)} {ha.attr(wk, 'temperature')} · {ha.attr(ft, 'temperature')} · {ha.s('input_text.hz_wintergarten_pv_status')}")
+    ha.dienst("input_boolean.turn_off", entity_id="input_boolean.hz_wintergarten_pv_heizfreigabe")
+    pruefe(ha.warte(lambda: ha.s(wk) == "off", 40) and ha.warte(lambda: ha.attr(ft, "temperature") == 22, 60), "PV-Heizen aus: Klimagerät aus, Thermostat übernimmt wieder",
+           f"{ha.s(wk)} {ha.attr(ft, 'temperature')}")
+    ha.dienst("input_select.select_option", entity_id="input_select.hz_wintergarten_heizprofil", option="Sommer")
+    pruefe(ha.warte(lambda: ha.attr(ft, "temperature") == 7), "Profil Sommer: Frostschutz 5 °C → Mindesttemperatur 7 °C des Geräts, kein Fehler im Protokoll", str(ha.attr(ft, "temperature")))
+    ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=28)
+    ha.dienst("input_number.set_value", entity_id="input_number.t_gast", value=25)
+    ha.dienst("input_select.select_option", entity_id="input_select.hz_wintergarten_klima_modus", option="Automatik Kühlen")
+    pruefe(ha.warte(lambda: ha.s(wk) == "cool" and ha.attr(wk, "temperature") == 18), "Klimaautomatik: WLAN-Klimagerät kühlt mit 18 °C", f"{ha.s(wk)} {ha.attr(wk, 'temperature')}")
+    ha.dienst("input_select.select_option", entity_id="input_select.hz_wintergarten_klima_modus", option="Aus")
+    pruefe(ha.warte(lambda: ha.s(wk) == "off"), "Klima-Modus Aus: Klimagerät aus", ha.s(wk))
+    wg = {}
+    ha.ablauf({"init": lambda sch: wg.update(m=sch.get("menu_options")) and None}, optionen_fuer=ha.eintrag("Wintergarten")["entry_id"])
+    pruefe("geraet" in (wg.get("m") or []) and "ir" not in wg["m"], "„Konfigurieren“: Gerätetausch angeboten, IR-Anlernen entfällt", str(wg))
+    ha.rest("DELETE", f"/api/config/config_entries/entry/{ha.eintrag('Wintergarten')['entry_id']}")
+    pruefe(ha.warte(lambda: not ha.helfer("wintergarten")), "Raum gelöscht: alle Helfer entfernt")
+
+
 def main():
     ha = HA(URL, anmelden(), timeout=90)
+
+    def ausloeser(aid):  # Auslöser des letzten Laufs (Trace-Liste) – Zuordnung bzw. Diagnose
+        try:
+            liste = [x for x in ha.befehl("trace/list", domain="automation", item_id=aid) or [] if x.get("script_execution") != "failed_conditions"]
+            return str(max(liste, key=lambda x: x["timestamp"]["start"]).get("trigger", "")) if liste else "–"
+        except Exception as ex:  # noqa: BLE001
+            return f"? {ex}"
     version = ha.verbinden()
     print(f"Lokale Test-Instanz: Home Assistant {version} auf {URL}")
     http_bestaetigen(ha)
@@ -367,8 +448,8 @@ def main():
     pruefe(ha.attr("input_select.hz_buro_heizprofil", "options") == ["Komfort", "Übergang", "Sommer", "Aus"], "Heizprofil-Auswahl enthält nur die aktivierten Profile plus Sommer und Aus")
     bps = ha.befehl("blueprint/list", domain="automation")
     bp1 = bps.get("ha_heizung_universal/universelle_raumheizungssteuerung.yaml", {})
-    pruefe("metadata" in bp1 and len(bp1["metadata"].get("input", {})) == 24 and all(f"profil_{p}_{t}" in bp1["metadata"]["input"] for p in ("komfort", "uebergang", "urlaub", "sommer") for t in ("wt", "sa", "so")),
-           "Home Assistant hat Blueprint 1 angenommen: 24 Abschnitte, darunter je Profil „Montag bis Freitag“, „Samstag“, „Sonntag“", str(bp1)[:200])
+    pruefe("metadata" in bp1 and len(bp1["metadata"].get("input", {})) == 25 and "standort" in bp1["metadata"]["input"] and all(f"profil_{p}_{t}" in bp1["metadata"]["input"] for p in ("komfort", "uebergang", "urlaub", "sommer") for t in ("wt", "sa", "so")),
+           "Home Assistant hat Blueprint 1 angenommen: 25 Abschnitte (mit „Heizen nach Standort“), darunter je Profil „Montag bis Freitag“, „Samstag“, „Sonntag“", str(bp1)[:200])
     pruefe(ha.warte(lambda: ha.s("automation.heizung_buro") == "on"), "Automation „Heizung Büro“ läuft (Home Assistant hat Blueprint und Eingaben geprüft)", str(ha.s("automation.heizung_buro")))
     sid = "hz_buro_zeitplan_komfort"
     plan = next(x for x in ha.befehl("schedule/list") if x["id"] == sid)
@@ -567,6 +648,12 @@ def main():
     pruefe(ok, "PV-Überschussheizen: Heizkörper geschlossen, danach Heizbefehl „heizen_24“ über den Broadlink des Raums",
            f"Status: {ha.s('input_text.hz_wohnzimmer_pv_status')} · BT {ha.s('climate.bt_wohnzimmer')}")
     pruefe(ha.s("climate.bt_wohnzimmer") == "off", "Während PV-Heizen hält die Raumheizung das Better Thermostat geschlossen", str(ha.s("climate.bt_wohnzimmer")))
+    # 1.11.8 (Bausteine 1.9.0): Während PV heizt, laufen das 30-s-Raster von PV-Heizen und die Minutenprüfung der Klimaautomatik weiter
+    pv_lt0, kl_lt0 = ha.attr("automation.pv_heizen_wohnzimmer", "last_triggered"), ha.attr("automation.klima_wohnzimmer", "last_triggered")
+    pruefe(ha.warte(lambda: ha.attr("automation.pv_heizen_wohnzimmer", "last_triggered") != pv_lt0
+                    and ha.attr("automation.klima_wohnzimmer", "last_triggered") != kl_lt0, 75),
+           "Vorprüfung (1.11.8): Solange PV heizt, laufen 30-s-Raster (PV-Heizen) und Minutenprüfung (Klimaautomatik) weiter",
+           f"PV {ausloeser('hz_wohnzimmer_pv')} · Klima {ausloeser('hz_wohnzimmer_klima')}")
     ha.dienst("input_boolean.turn_off", entity_id="input_boolean.hz_wohnzimmer_pv_heizfreigabe")
     pruefe(ha.warte(lambda: (ha.attr("remote.broadlink_wohnzimmer", "gesendet") or [""])[-1] == "heizen_24_off", 40) and ha.warte(lambda: ha.s("climate.bt_wohnzimmer") == "heat", 60),
            "PV-Freigabe aus → „heizen_24_off“ gesendet, Raumheizung übernimmt wieder",
@@ -629,6 +716,30 @@ def main():
     ha.zeitplan("hz_gast_zeitplan_komfort", jetzt_aktiv_plan())
     pruefe(ha.warte(lambda: (ha.s("climate.bt_gast"), ha.attr("climate.bt_gast", "temperature")) == ("heat", 21)) and "f=ohne" in ha.s("input_text.hz_gast_status"),
            "Raum ohne Fenster heizt normal (keine Scheinpause): 21 °C, heat", f"{ha.s('climate.bt_gast')} {ha.attr('climate.bt_gast', 'temperature')}")
+    # Auslöser (Bausteine 1.8.0, Prüfung 26.11.2026): Außentemperatur löst Heizung/Klima nur beim Überschreiten ihrer Schwellen aus – hier in HA selbst
+    def lt(e):
+        return ha.attr(e, "last_triggered")
+    time.sleep(2)
+    k_min = float(ha.auto_cfg("hz_gast_klima")["use_blueprint"]["input"].get("aussen_min", 16))
+    s_grenze = float(ha.auto_cfg("hz_gast_raumheizung")["use_blueprint"]["input"].get("aussensperre_grenze", 20))
+    vor_h, vor_k = lt("automation.heizung_gast"), lt("automation.klima_gast")
+    for w in (9, 11, k_min - 1):
+        ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=w)
+        time.sleep(1)
+    time.sleep(2)
+    pruefe(lt("automation.heizung_gast") == vor_h and lt("automation.klima_gast") == vor_k,
+           f"Auslöser: Außentemperatur 8 → 9 → 11 → {k_min - 1:g} °C (unter „Kühlen erst ab“ und Außensperre): weder Heizung noch Klima laufen",
+           f"Heizung {vor_h} → {lt('automation.heizung_gast')} · Klima {vor_k} → {lt('automation.klima_gast')}")
+    ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=k_min + 1)
+    pruefe(ha.warte(lambda: lt("automation.klima_gast") != vor_k, 10) and lt("automation.heizung_gast") == vor_h,
+           f"Auslöser: {k_min + 1:g} °C überschreitet „Kühlen erst ab“ → nur die Klimaautomatik läuft, die Heizung nicht",
+           f"Heizung {vor_h} → {lt('automation.heizung_gast')} · Klima {vor_k} → {lt('automation.klima_gast')}")
+    ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=s_grenze + 1)
+    pruefe(ha.warte(lambda: lt("automation.heizung_gast") != vor_h and ha.attr("climate.bt_gast", "temperature") == 5, 15),
+           f"Auslöser: {s_grenze + 1:g} °C überschreitet die Außensperre → Heizung läuft, Frostschutz 5 °C", f"{ha.attr('climate.bt_gast', 'temperature')}")
+    ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=8)
+    pruefe(ha.warte(lambda: ha.attr("climate.bt_gast", "temperature") == 21, 15),
+           "Auslöser: zurück auf 8 °C → Außensperre aufgehoben, wieder 21 °C", f"{ha.attr('climate.bt_gast', 'temperature')}")
     # Kühlen über den Broadlink dieses Raums; danach: Befehl fehlt / Broadlink aus → kein vorgetäuschter Erfolg
     ha.dienst("input_number.set_value", entity_id="input_number.t_aussen", value=26)
     ha.dienst("input_select.select_option", entity_id="input_select.hz_gast_heizprofil", option="Sommer")
@@ -909,6 +1020,22 @@ def main():
            f"{gs()[n:]} {watt()} W · IR-Fehler {ha.s('input_boolean.hz_wohnzimmer_pv_ir_fehler')}")
     ha.auto_aendern("hz_wohnzimmer_klima", steckdose_halten=True)
     ha.dienst("hz_testgeraete.klima_taub", anzahl=0)
+    # 1.11.8 (Bausteine 1.9.0): Leerlauf – nichts zu schalten, keine Frist, Status steht schon → weder PV-Raster noch Klima-Minutenprüfung erzeugen Läufe
+    pv_flags = ("regelung_aktiv", "heizbefehl_aktiv", "ir_auftrag_offen", "startvorbereitung")
+    def aus_seit(eid):  # Sekunden seit dem letzten Zustandswechsel
+        z = ha.zustand(eid) or {}
+        return time.time() - dt.datetime.fromisoformat(z["last_changed"]).timestamp() if z.get("last_changed") else 0
+    # erst nach der zweiten Rückmeldeprüfung („heizbefehl_aktiv“ seit 2 × Prüfzeit aus, hier 2 × 1 min) zählen – sie ist ein echter, gewollter Lauf
+    ruhig = ha.warte(lambda: ha.s("input_text.hz_wohnzimmer_pv_status") == "Blockiert: PV-Heizfreigabe ausgeschaltet"
+                     and all(ha.s("input_boolean.hz_wohnzimmer_pv_" + f) == "off" for f in pv_flags)
+                     and aus_seit("input_boolean.hz_wohnzimmer_pv_heizbefehl_aktiv") >= 135, 240)
+    time.sleep(5)
+    pv_lt0, kl_lt0 = lt("automation.pv_heizen_wohnzimmer"), lt("automation.klima_wohnzimmer")
+    time.sleep(95)  # drei 30-s-Takte und mindestens eine Minutenprüfung
+    pruefe(ruhig and lt("automation.pv_heizen_wohnzimmer") == pv_lt0 and lt("automation.klima_wohnzimmer") == kl_lt0,
+           "Vorprüfung (1.11.8): Im Leerlauf (Freigabe aus, Status steht) laufen in 95 s weder PV-Heizen noch die Klimaautomatik – keine Datenbankzeilen",
+           f"Status {ha.s('input_text.hz_wohnzimmer_pv_status')} · PV {pv_lt0} → {lt('automation.pv_heizen_wohnzimmer')} ({ausloeser('hz_wohnzimmer_pv')})"
+           f" · Klima {kl_lt0} → {lt('automation.klima_wohnzimmer')} ({ausloeser('hz_wohnzimmer_klima')})")
 
     # ------------------------------------------------------------------ G. Karte versetzen, Neustart
     titel("G. Karte neu platzieren, Neustart von Home Assistant")
@@ -931,6 +1058,11 @@ def main():
            and len(ipad[1]["cards"]) == 3 and "hz_buro" not in json.dumps(ipad[1]),
            "iPad-Dashboard: Karte in neuem Abschnitt an erster Stelle im Farbverlauf-Design; die alte Karte ist entfernt, übrige Karten unverändert")
     ha.dienst("input_boolean.turn_on", entity_id="input_boolean.f_wohnzimmer_1")
+    # Update der Integration nachstellen: installierter PV-Baustein trägt eine alte Paketversion → beim Start erneuern
+    bp_pv = log.parent / "blueprints" / "automation" / "ha_heizung_universal" / "pv_ueberschussheizen.yaml"
+    bp_text = bp_pv.read_text(encoding="utf-8")
+    bp_version = re.search(r"Paketversion (\d+\.\d+\.\d+) ", bp_text).group(1)
+    bp_pv.write_text(bp_text.replace(f"Paketversion {bp_version} ", "Paketversion 0.0.1 "), encoding="utf-8")
     time.sleep(3)
     try:
         ha.dienst("homeassistant.stop")
@@ -958,6 +1090,10 @@ def main():
     autos = ["automation.heizung_buro", "automation.heizung_bad", "automation.heizung_wohnzimmer", "automation.klima_wohnzimmer", "automation.pv_heizen_wohnzimmer",
              "automation.heizung_gast", "automation.klima_gast", "automation.heizung_keller"]
     pruefe(ha is not None and all(ha.warte(lambda a=a: ha.s(a) == "on", 60) for a in autos), "Nach dem Neustart laufen alle 8 Automationen wieder")
+    sich = list((log.parent / "heizung_universal" / "bausteine_sicherung").glob("pv_ueberschussheizen_*.yaml"))
+    pruefe(f"Paketversion {bp_version} " in bp_pv.read_text(encoding="utf-8") and sich and "Paketversion 0.0.1 " in sich[0].read_text(encoding="utf-8"),
+           "Integration aktualisiert beim Start einen veralteten Baustein (PV-Heizen) auf den Stand des Pakets; alte Fassung gesichert",
+           str([x.name for x in sich]))
     pruefe(ha.warte(lambda: ha.s("input_boolean.hz_wohnzimmer_fensterstatus") == "on" and ha.s("climate.bt_wohnzimmer") == "off", 40),
            "Neustart bei offenem Fenster: Fensterstatus an, Heizpause besteht sofort wieder", f"{ha.s('input_boolean.hz_wohnzimmer_fensterstatus')} {ha.s('climate.bt_wohnzimmer')}")
     ha.dienst("input_boolean.turn_off", entity_id="input_boolean.f_wohnzimmer_1")
@@ -976,6 +1112,7 @@ def main():
 
     # ------------------------------------------------------------------ J. Umstieg: alte Steuerung nach dem Muster des Wohnzimmers
     titel("J. Umstieg eines Raums mit alter Steuerung (Muster: Heizung, Boost, Klima, PV-Heizen, IR-Skripte, TV am selben Broadlink)")
+    bp_stand = {f.name: f.stat().st_mtime_ns for f in (log.parent / "blueprints" / "automation" / "ha_heizung_universal").glob("*.yaml")} if log else {}
     alte_steuerung_anlegen(ha)
     original = {aid: ha.auto_cfg(aid) for aid in ALT_AUTOS}
     alt_schritt, j_sender, j_klima, j_lernen, j_pv = [], [], [], [], []
@@ -1129,6 +1266,8 @@ def main():
            "Sicherung der gelöschten Konfiguration liegt vor; Rollladen und „Heizung Aus“ bestehen weiter")
 
     # ------------------------------------------------------------------ K. Zurück aus der Zusammenfassung, Funktionen nachträglich ändern
+    neu_geschrieben = [f.name for f in (log.parent / "blueprints" / "automation" / "ha_heizung_universal").glob("*.yaml") if bp_stand.get(f.name) != f.stat().st_mtime_ns] if log else []
+    pruefe(not neu_geschrieben, "Neuer Raum mit Klima und PV: bereits aktuelle Blueprints werden nicht erneut gespeichert", str(neu_geschrieben))
     titel("K. „Etwas ändern“ in der Zusammenfassung und „Funktionen ändern“ unter Konfigurieren")
     fk, wk, bk, pk = [], [], [], []
     r = ha.ablauf({
@@ -1330,6 +1469,84 @@ def main():
     pruefe(ha.s(sd) == "off", "Testbetrieb: Entscheidung nur im Logbuch, Steckdose bleibt aus")
     ha.auto_aendern("hz_kinder_klima", ausgabe_modus="produktiv")
     ha.dienst("input_select.select_option", entity_id="input_select.hz_kinder_klima_modus", option="Aus")
+    # ------------------------------------------------------------------ S. Heizen nach Standort (Konfigurieren-Menü, Muster Kinderzimmer)
+    titel("S. Heizen nach Standort im Raum Kinder: Personen, Schule, Wartezeit, Heimweg, Klimaanlage folgt dem Standort")
+    for name in ("Kind Eins", "Kind Zwei"):
+        ha.befehl("person/create", name=name, user_id=None, device_trackers=[])  # wie die Oberfläche (ohne user_id stolpert HA beim Benutzerabgleich)
+    ha.befehl("zone/create", name="Schule Test", latitude=50.1, longitude=8.0, radius=150, passive=False, icon="mdi:school")
+    p1, p2, zs = "person.kind_eins", "person.kind_zwei", "zone.schule_test"
+
+    def ort(p, st):
+        ha.rest("POST", f"/api/states/{p}", {"state": st, "attributes": {"friendly_name": p.split(".")[1].replace("_", " ").title()}})
+
+    def st_feld(k):
+        return dict(x.split("=", 1) for x in (ha.s("input_text.hz_kinder_status") or "").split("|") if "=" in x).get(k)
+    ort(p1, "home")
+    ort(p2, "home")
+    ha.dienst("input_select.select_option", entity_id="input_select.hz_kinder_heizprofil", option="Komfort")
+    rh_vorher = ha.auto_cfg("hz_kinder_raumheizung")
+    ha.auto_aendern("hz_kinder_raumheizung", **{f"komfort_{t}1_{k}": v for t in ("wt", "sa", "so") for k, v in (("aktiv", True), ("von", "00:00:00"), ("bis", "23:59:00"))})
+    pruefe(ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 21), "Ausgangslage: Heizphase den ganzen Tag, 21 °C", str(ha.attr("climate.trv_buero", "temperature")))
+    eintrag_l = ha.eintrag("Kinder")["entry_id"]
+    menue = ha.rest("POST", "/api/config/config_entries/options/flow", {"handler": eintrag_l, "show_advanced_options": False})
+    ha.rest("DELETE", f"/api/config/config_entries/options/flow/{menue['flow_id']}")
+    formular = []
+    r = ha.ablauf({"init": {"next_step_id": "standort"},
+                   "standort": lambda sch: formular.append(sch) or {"personen": [p1, p2], "zonen": [zs], "wartezeit": 30, "heimweg": 120, "klima": True}},
+                  optionen_fuer=eintrag_l)
+    time.sleep(3)
+    rh = ha.auto_cfg("hz_kinder_raumheizung")["use_blueprint"]["input"]
+    kl = ha.auto_cfg("hz_kinder_klima")["use_blueprint"]["input"]
+    felder = [f["name"] for f in formular[0]["data_schema"]] if formular else []
+    pruefe("standort" in (menue.get("menu_options") or []) and felder == ["personen", "zonen", "wartezeit", "heimweg", "klima"],
+           "Menü „Heizen nach Standort“ vorhanden; Formular mit Personen, Orten, Wartezeit, Heimweg und „Klimaanlage folgt“", str(felder))
+    pruefe(r.get("reason") == "standort_fertig" and ha.s("input_text.hz_kinder_standort") is not None and ha.s("input_boolean.hz_kinder_anwesend") is not None
+           and rh.get("standort_aktiv") is True and rh.get("standort_personen") == [p1, p2] and rh.get("standort_zonen") == [zs]
+           and rh.get("standort_merker") == "input_text.hz_kinder_standort" and kl.get("anwesenheit") == "input_boolean.hz_kinder_anwesend",
+           "Eingerichtet: zwei Helfer angelegt, Heizungsautomation und Anwesenheit der Klimaanlage eingetragen", str(r.get("reason")))
+    e = next(x for x in ha.rest("GET", "/api/config/config_entries/entry") if x["entry_id"] == eintrag_l)
+    pruefe(ha.warte(lambda: (ha.s("input_text.hz_kinder_standort") or "").startswith("f=0;kind_eins=H") and st_feld("o") == "da"
+                    and ha.s("input_boolean.hz_kinder_anwesend") == "on" and ha.attr("climate.trv_buero", "temperature") == 21),
+           "Beide zuhause: Merker geschrieben, Status „da“, Anwesend an, weiter 21 °C", f"{ha.s('input_text.hz_kinder_standort')} {st_feld('o')}")
+    ha.auto_aendern("hz_kinder_raumheizung", standort_wartezeit=1)
+    ort(p1, "not_home")
+    ort(p2, "not_home")
+    time.sleep(3)
+    noch = ha.attr("climate.trv_buero", "temperature")
+    pruefe(noch == 21 and "kind_zwei=U" in (ha.s("input_text.hz_kinder_standort") or ""), "Beide unterwegs: während der Wartezeit weiter 21 °C", str(noch))
+    pruefe(ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 17 and st_feld("g") == "Abwesend" and ha.s("input_boolean.hz_kinder_anwesend") == "off", 150),
+           "Nach der Wartezeit (Frist im Merker, Vorlagen-Auslöser): Absenkung 17 °C, Betrieb „Abwesend“, Anwesend aus",
+           f"{ha.attr('climate.trv_buero', 'temperature')} {st_feld('g')} {ha.s('input_text.hz_kinder_standort')}")
+    ort(p2, "Schule Test")
+    time.sleep(2)
+    ort(p1, "home")
+    pruefe(ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 21 and ha.s("input_boolean.hz_kinder_anwesend") == "on"),
+           "Eins kommt heim (Zwei in der Schule): sofort wieder 21 °C")
+    ort(p1, "not_home")
+    pruefe(ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 17, 150), "Eins wieder unterwegs, Zwei in der Schule: nach der Wartezeit 17 °C")
+    ort(p2, "not_home")
+    pruefe(ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 21 and "kind_zwei=W" in (ha.s("input_text.hz_kinder_standort") or "")),
+           "Zwei verlässt die Schule (Heimweg): sofort 21 °C", ha.s("input_text.hz_kinder_standort"))
+    ort(p1, "unknown")
+    time.sleep(3)
+    pruefe(ha.attr("climate.trv_buero", "temperature") == 21 and "kind_eins=U" in (ha.s("input_text.hz_kinder_standort") or ""),
+           "Eins ohne Standort: letzter Stand (unterwegs) bleibt gespeichert", ha.s("input_text.hz_kinder_standort"))
+    formular = []
+    r = ha.ablauf({"init": {"next_step_id": "standort"},
+                   "standort": lambda sch: formular.append(sch) or {"wartezeit": 30, "heimweg": 120, "klima": False}}, optionen_fuer=eintrag_l)
+    time.sleep(3)
+    vorgabe = next((f.get("description", {}).get("suggested_value") for f in formular[0]["data_schema"] if f["name"] == "personen"), None) if formular else None
+    rh = ha.auto_cfg("hz_kinder_raumheizung")["use_blueprint"]["input"]
+    kl = ha.auto_cfg("hz_kinder_klima")["use_blueprint"]["input"]
+    e = next(x for x in ha.rest("GET", "/api/config/config_entries/entry") if x["entry_id"] == eintrag_l)
+    pruefe(vorgabe == [p1, p2], "Zweiter Aufruf: Formular mit den eingetragenen Personen vorausgefüllt", str(vorgabe))
+    pruefe(r.get("reason") == "standort_fertig" and not any(k.startswith("standort_") for k in rh) and kl.get("anwesenheit") == "input_boolean.anwesend_test"
+           and ha.s("input_text.hz_kinder_standort") is None and ha.s("input_boolean.hz_kinder_anwesend") is None
+           and ha.warte(lambda: ha.attr("climate.trv_buero", "temperature") == 21) and st_feld("o") == "",
+           "Ohne Personen = ausgeschaltet: Eingaben und Helfer entfernt, Klimaanlage wieder am vorigen Anwesenheits-Helfer, Heizplan wie vorher",
+           f"{r.get('reason')} {kl.get('anwesenheit')} {[k for k in rh if k.startswith('standort_')]}")
+    ha.rest("POST", "/api/config/automation/config/hz_kinder_raumheizung", rh_vorher)
+    time.sleep(2)
     # Funktionen ändern: von Steckdose auf IR-Sender umstellen, danach Klima ganz entfernen
     eintrag_l = ha.eintrag("Kinder")["entry_id"]
     r = ha.ablauf({"init": {"next_step_id": "funktionen"},
@@ -1510,12 +1727,17 @@ def main():
     bt2 = ha.rest("POST", "/api/config/config_entries/flow", {"handler": "better_thermostat"})
     ha.rest("POST", f"/api/config/config_entries/flow/{bt2['flow_id']}", {"name": "BT Zweit"})
     ha.warte(lambda: ha.s("climate.bt_zweit") is not None)
-    r = ha.ablauf({"init": {"next_step_id": "geraet"}, "geraet": {"alt": "climate.trv_bad"}, "geraet_neu": {"neu": "climate.bt_zweit"}},
+    gb = []
+    ha.ablauf({"init": {"next_step_id": "geraet"}, "geraet": {"alt": "climate.trv_bad"}, "geraet_neu": [{"neu": "climate.bt_zweit"}, lambda sch: gb.append(sch)]},
+              optionen_fuer=eintrag_o)
+    pruefe(gb and (gb[0].get("errors") or {}).get("base") == "geraet_ist_bt" and ha.attr("climate.bt_fenstertest", "trvs") == ["climate.trv_bad"],
+           "Ein Better Thermostat als Ersatz für ein Heizkörperthermostat wird abgelehnt, nichts geändert", str(gb and gb[0].get("errors")))
+    r = ha.ablauf({"init": {"next_step_id": "geraet"}, "geraet": {"alt": "climate.trv_bad"}, "geraet_neu": {"neu": "climate.anderer_hersteller"}},
                   optionen_fuer=eintrag_o)
     hw = (r.get("description_placeholders") or {}).get("hinweis", "")
     time.sleep(2)
     pruefe(r.get("reason") == "geraet_fertig" and "anderen Geräte-Integration" in hw and ha.attr("climate.bt_fenstertest", "trvs") == ["climate.trv_bad"],
-           "Heizkörperthermostat einer anderen Geräte-Integration: im Better Thermostat nicht getauscht, deutlicher Hinweis", hw[:160])
+           "Heizkörperthermostat anderer Bauart, das Better Thermostat nicht annimmt (Nachbau ohne Dialog): dort nicht getauscht, deutlicher Hinweis", hw[:160])
     r = ha.ablauf({"init": {"next_step_id": "alt_zurueck"}, "alt_zurueck": {"bestaetigt": True}}, optionen_fuer=eintrag_o)
     pruefe(r.get("reason") == "alt_zurueck_fertig" and ha.warte(lambda: ha.attr("climate.bt_fenstertest", "window_sensor") == "input_boolean.alt_fenster_probe")
            and ha.s("automation.heizung_fenster_fail_safe_probe") == "on",
@@ -1527,6 +1749,22 @@ def main():
     pruefe(ha.warte(lambda: ha.attr("climate.bt_fenstertest", "window_sensor") == "input_boolean.alt_fenster_probe"),
            "Raum gelöscht: Better Thermostat zurück am alten Fenster-Helfer", str(ha.attr("climate.bt_fenstertest", "window_sensor")))
 
+    abschnitt_u(ha)
+
+    # ------------------------------------------------------------------ V. Verbindung der Integration nach langem Leerlauf
+    titel("V. Verbindung der Integration: langer Leerlauf (wie beim Einlesen einer großen alten Steuerung)")
+    roh = HAVerbindung(URL, anmelden(), timeout=60)
+    roh.verbinden()
+    ok1 = bool(roh.befehl("get_config"))
+    time.sleep(100)  # länger als Ping-Abstand (55 s) plus Antwortfrist: HA trennt eine unbeantwortete Verbindung
+    try:
+        ok2 = bool(roh.befehl("get_config"))
+        meldung = ""
+    except Exception as ex:  # noqa: BLE001
+        ok2, meldung = False, repr(ex)
+    roh.schliessen()
+    pruefe(ok1 and ok2, "Nach 100 s ohne WebSocket-Verkehr funktioniert der nächste Befehl (frisch verbunden statt „Broken pipe“)", meldung)
+
     # ------------------------------------------------------------------ I. Protokoll
     titel("I. Protokoll von Home Assistant")
     if log and log.exists():
@@ -1534,9 +1772,7 @@ def main():
         erwartet = ("Command not found", "IR-Senden fehlgeschlagen", "No infrared code received", "has not been tested by Home Assistant",
                     "automation.klima_gast]", "libturbojpeg", "FFmpeg", "ffmpeg")
         fehler = [z for z in zeilen if (" ERROR " in z or "custom_components/heizung_universal" in z or ("WARNING" in z and ("emplate" in z or "blueprint" in z.lower())))
-                  and not any(e in z for e in erwartet)
-                  # Testraum „Kinder“ verwendet ein Heizkörperthermostat (7–35 °C) als Thermostat: Frostschutz 5 °C wird von diesem Testgerät abgelehnt
-                  and not ("heizung_kinder" in z and ("Provided temperature 5.0" in z or "Accepted range is 7 to 35" in z))]
+                  and not any(e in z for e in erwartet)]
         pruefe(not fehler, f"Keine unerwarteten Fehler, Template- oder Blueprint-Warnungen im Protokoll ({len(zeilen)} Zeilen)", " | ".join(f[:230] for f in fehler[:4]))
     ok = sum(1 for e, _ in ERG if e)
     print(f"\nAbnahme in echter Home-Assistant-Instanz: {ok}/{len(ERG)} Prüfungen bestanden")
